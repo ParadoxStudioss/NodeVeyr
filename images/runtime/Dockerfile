@@ -1,0 +1,35 @@
+FROM --platform=linux/amd64 golang:1.26.12-bookworm@sha256:e3f6547f673c938b5f12db74f18a76c619f4c424cdd2939a56fd8b49d18e169c AS core
+WORKDIR /src
+ENV CGO_ENABLED=0 GOTOOLCHAIN=local GOOS=linux GOARCH=amd64
+COPY go.mod ./
+COPY cmd ./cmd
+COPY internal ./internal
+RUN go build -mod=readonly -trimpath -buildvcs=false -ldflags=-buildid= -o /result/nodeveyr ./cmd/nodeveyr
+
+FROM --platform=linux/amd64 node:24.24.0-bookworm-slim@sha256:987aaf3d2df4ec9686fff519d7a4f88b30843b1eed8576c14a045db49fcced96 AS build
+WORKDIR /src
+ENV SOURCE_DATE_EPOCH=0 TZ=UTC LC_ALL=C
+COPY go.mod package.json package-lock.json tsconfig.json ./
+COPY images/runtime/Dockerfile images/runtime/Dockerfile
+COPY apps ./apps
+COPY packages ./packages
+COPY release ./release
+COPY branding ./branding
+RUN npm ci --ignore-scripts --no-audit && npm run build
+COPY --from=core /result/nodeveyr /result/nodeveyr
+COPY --from=core /usr/local/go/LICENSE /result/go-LICENSE
+RUN node release/package.mjs /result/nodeveyr /payload /result/go-LICENSE
+
+FROM scratch AS payload
+COPY --from=build /payload/ /
+
+FROM --platform=linux/amd64 node:24.24.0-bookworm-slim@sha256:987aaf3d2df4ec9686fff519d7a4f88b30843b1eed8576c14a045db49fcced96 AS runtime
+WORKDIR /opt/nodeveyr
+COPY --from=build /payload/tree/ .
+COPY --from=core /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
+RUN install -d -o 1000 -g 1000 -m 0700 /var/lib/nodeveyr
+ENV NODE_ENV=production NODEVEYR_DATA=/var/lib/nodeveyr TZ=UTC
+USER 1000:1000
+STOPSIGNAL SIGTERM
+ENTRYPOINT ["/opt/nodeveyr/nodeveyr"]
+CMD ["serve"]

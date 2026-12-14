@@ -1,0 +1,25 @@
+{
+  "name": "nodeveyr",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "workspaces": ["apps/*", "packages/*"],
+  "engines": { "node": "24.24.0", "npm": "11.21.3" },
+  "packageManager": "npm@11.21.3",
+  "scripts": {
+    "check:pins": "node release/check-pins.mjs",
+    "typecheck": "tsc --noEmit",
+    "build:web": "vite build apps/panel-web",
+    "build:api": "node release/build-api.mjs",
+    "build": "npm run check:pins && npm run build:web && npm run build:api",
+    "test": "node --test tests/*.test.mjs"
+  },
+  "devDependencies": {
+    "@axe-core/playwright": "4.14.1",
+    "@playwright/test": "1.66.0",
+    "@types/node": "24.19.5",
+    "esbuild": "0.28.2",
+    "typescript": "5.9.3",
+    "vite": "7.3.8"
+  }
+}

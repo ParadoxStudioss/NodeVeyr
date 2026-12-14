@@ -1,0 +1,26 @@
+/node_modules/
+**/node_modules/
+/.work/
+/out/
+**/dist/
+/playwright-report/
+/test-results/
+/stages/.run-coordination/
+.env
+.env.*
+*.pem
+*.key
+*.sqlite*
+# Local plans, evidence, reference exports and documentation
+/stages/
+/research/
+/pterodactyl/
+**/docs/
+**/evidence/
+**/.work/
+**/out/
+**/test-results/
+**/playwright-report/
+*.md
+*.markdown
+!/README.md

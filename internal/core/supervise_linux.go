@@ -1,0 +1,117 @@
+package core
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"syscall"
+	"time"
+)
+
+type Panel struct {
+	cmd       *exec.Cmd
+	socket    string
+	token     string
+	exited    chan struct{}
+	client    *http.Client
+	transport *http.Transport
+}
+
+func StartPanel(dataRoot, entry string, log io.Writer) (*Panel, error) {
+	key := make([]byte, 32)
+	rand.Read(key)
+	socket := filepath.Join(dataRoot, "run", hex.EncodeToString(key[:8])+".sock")
+	if len(socket) > 107 {
+		return nil, errors.New("data path is too long for the Panel socket")
+	}
+	transport := &http.Transport{
+		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+			return (&net.Dialer{}).DialContext(ctx, "unix", socket)
+		},
+		MaxIdleConnsPerHost: 2,
+		IdleConnTimeout:     5 * time.Second,
+	}
+	p := &Panel{
+		socket: socket, token: hex.EncodeToString(key), exited: make(chan struct{}),
+		client: &http.Client{Transport: transport, Timeout: time.Second}, transport: transport,
+	}
+	p.cmd = exec.Command("node", entry)
+	p.cmd.Env = []string{
+		"NODE_ENV=production", "TZ=UTC", "NODEVEYR_PANEL_SOCKET=" + socket,
+		"NODEVEYR_PANEL_TOKEN=" + p.token, "NODEVEYR_PANEL_DATA=" + dataRoot,
+	}
+	p.cmd.Dir = filepath.Dir(entry)
+	p.cmd.Stdout, p.cmd.Stderr = log, log
+	p.cmd.SysProcAttr = &syscall.SysProcAttr{Pdeathsig: syscall.SIGKILL}
+	if err := p.cmd.Start(); err != nil {
+		return nil, err
+	}
+	go func() {
+		defer close(p.exited)
+		if err := p.cmd.Wait(); err != nil {
+			fmt.Fprintln(log, "Panel process exited.")
+		}
+	}()
+	return p, nil
+}
+
+func (p *Panel) Ready(ctx context.Context) (PanelReady, error) {
+	response, err := p.request(ctx, http.MethodGet, "/ready", nil)
+	if err != nil {
+		return PanelReady{}, err
+	}
+	defer response.Body.Close()
+	if response.StatusCode != http.StatusOK {
+		return PanelReady{}, errors.New("Panel did not report readiness")
+	}
+	return DecodePanelReady(response.Body)
+}
+
+func (p *Panel) SetupPhase(ctx context.Context) (*http.Response, error) {
+	return p.request(ctx, http.MethodGet, "/setup", nil)
+}
+
+func (p *Panel) ClaimOwner(ctx context.Context, body io.Reader) (*http.Response, error) {
+	return p.request(ctx, http.MethodPost, "/setup/claim", body)
+}
+
+func (p *Panel) IssueClaim(ctx context.Context) (*http.Response, error) {
+	return p.request(ctx, http.MethodPost, "/operator/setup-claim", nil)
+}
+
+func (p *Panel) request(ctx context.Context, method, path string, body io.Reader) (*http.Response, error) {
+	request, err := http.NewRequestWithContext(ctx, method, "http://panel.local"+path, body)
+	if err != nil {
+		return nil, err
+	}
+	request.Header.Set("Authorization", "Bearer "+p.token)
+	if body != nil {
+		request.Header.Set("Content-Type", "application/json")
+	}
+	return p.client.Do(request)
+}
+
+func (p *Panel) Close() {
+	p.transport.CloseIdleConnections()
+	defer os.Remove(p.socket)
+	_ = p.cmd.Process.Signal(syscall.SIGTERM)
+	timer := time.NewTimer(4 * time.Second)
+	defer timer.Stop()
+	select {
+	case <-p.exited:
+	case <-timer.C:
+		_ = p.cmd.Process.Kill()
+		select {
+		case <-p.exited:
+		case <-time.After(time.Second):
+		}
+	}
+}

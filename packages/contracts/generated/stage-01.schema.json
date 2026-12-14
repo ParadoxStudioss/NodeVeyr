@@ -1,0 +1,414 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "definitions": {
+    "PanelReady": {
+      "additionalProperties": false,
+      "type": "object",
+      "required": [
+        "version",
+        "ready",
+        "node",
+        "sqlite"
+      ],
+      "properties": {
+        "version": {
+          "const": 1,
+          "type": "number"
+        },
+        "ready": {
+          "type": "boolean"
+        },
+        "node": {
+          "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+$",
+          "maxLength": 32,
+          "type": "string"
+        },
+        "sqlite": {
+          "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+$",
+          "maxLength": 32,
+          "type": "string"
+        }
+      }
+    },
+    "Readiness": {
+      "anyOf": [
+        {
+          "additionalProperties": false,
+          "type": "object",
+          "required": [
+            "version",
+            "ready",
+            "dataFormat",
+            "code",
+            "node",
+            "sqlite"
+          ],
+          "properties": {
+            "version": {
+              "const": 1,
+              "type": "number"
+            },
+            "ready": {
+              "const": true,
+              "type": "boolean"
+            },
+            "dataFormat": {
+              "const": 1,
+              "type": "number"
+            },
+            "code": {
+              "const": "READY",
+              "type": "string"
+            },
+            "node": {
+              "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+$",
+              "maxLength": 32,
+              "type": "string"
+            },
+            "sqlite": {
+              "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+$",
+              "maxLength": 32,
+              "type": "string"
+            }
+          }
+        },
+        {
+          "additionalProperties": false,
+          "type": "object",
+          "required": [
+            "version",
+            "ready",
+            "dataFormat",
+            "code"
+          ],
+          "properties": {
+            "version": {
+              "const": 1,
+              "type": "number"
+            },
+            "ready": {
+              "const": false,
+              "type": "boolean"
+            },
+            "dataFormat": {
+              "const": 1,
+              "type": "number"
+            },
+            "code": {
+              "const": "PANEL_UNAVAILABLE",
+              "type": "string"
+            }
+          }
+        }
+      ]
+    },
+    "Envelope": {
+      "anyOf": [
+        {
+          "additionalProperties": false,
+          "required": [
+            "version",
+            "requestId",
+            "ok",
+            "data"
+          ],
+          "type": "object",
+          "properties": {
+            "version": {
+              "const": 1,
+              "type": "number"
+            },
+            "requestId": {
+              "minLength": 1,
+              "maxLength": 128,
+              "type": "string"
+            },
+            "ok": {
+              "const": true,
+              "type": "boolean"
+            },
+            "data": {}
+          }
+        },
+        {
+          "additionalProperties": false,
+          "type": "object",
+          "required": [
+            "version",
+            "requestId",
+            "ok",
+            "error"
+          ],
+          "properties": {
+            "version": {
+              "const": 1,
+              "type": "number"
+            },
+            "requestId": {
+              "minLength": 1,
+              "maxLength": 128,
+              "type": "string"
+            },
+            "ok": {
+              "const": false,
+              "type": "boolean"
+            },
+            "error": {
+              "additionalProperties": false,
+              "type": "object",
+              "required": [
+                "code",
+                "message",
+                "retryable"
+              ],
+              "properties": {
+                "code": {
+                  "anyOf": [
+                    {
+                      "const": "INVALID_REQUEST",
+                      "type": "string"
+                    },
+                    {
+                      "const": "UNSUPPORTED_VERSION",
+                      "type": "string"
+                    },
+                    {
+                      "const": "PANEL_UNAVAILABLE",
+                      "type": "string"
+                    },
+                    {
+                      "const": "CONFLICT",
+                      "type": "string"
+                    },
+                    {
+                      "const": "NOT_AUTHORIZED",
+                      "type": "string"
+                    },
+                    {
+                      "const": "RESYNC_REQUIRED",
+                      "type": "string"
+                    }
+                  ]
+                },
+                "message": {
+                  "minLength": 1,
+                  "maxLength": 240,
+                  "type": "string"
+                },
+                "retryable": {
+                  "type": "boolean"
+                },
+                "operationId": {
+                  "minLength": 1,
+                  "maxLength": 128,
+                  "type": "string"
+                }
+              }
+            }
+          }
+        }
+      ]
+    },
+    "Operation": {
+      "additionalProperties": false,
+      "type": "object",
+      "required": [
+        "version",
+        "id",
+        "state",
+        "updatedAt"
+      ],
+      "properties": {
+        "version": {
+          "const": 1,
+          "type": "number"
+        },
+        "id": {
+          "minLength": 1,
+          "maxLength": 128,
+          "type": "string"
+        },
+        "state": {
+          "anyOf": [
+            {
+              "const": "REQUESTED",
+              "type": "string"
+            },
+            {
+              "const": "ACCEPTED",
+              "type": "string"
+            },
+            {
+              "const": "EXECUTING",
+              "type": "string"
+            },
+            {
+              "const": "APPLIED",
+              "type": "string"
+            },
+            {
+              "const": "CONFIRMED",
+              "type": "string"
+            },
+            {
+              "const": "REJECTED",
+              "type": "string"
+            },
+            {
+              "const": "FAILED",
+              "type": "string"
+            },
+            {
+              "const": "EXPIRED",
+              "type": "string"
+            },
+            {
+              "const": "CANCELLED",
+              "type": "string"
+            },
+            {
+              "const": "UNKNOWN",
+              "type": "string"
+            }
+          ]
+        },
+        "updatedAt": {
+          "pattern": "^\\d{4}-\\d\\d-\\d\\dT\\d\\d:\\d\\d:\\d\\d(?:\\.\\d+)?Z$",
+          "maxLength": 32,
+          "type": "string"
+        },
+        "error": {
+          "additionalProperties": false,
+          "type": "object",
+          "required": [
+            "code",
+            "message",
+            "retryable"
+          ],
+          "properties": {
+            "code": {
+              "anyOf": [
+                {
+                  "const": "INVALID_REQUEST",
+                  "type": "string"
+                },
+                {
+                  "const": "UNSUPPORTED_VERSION",
+                  "type": "string"
+                },
+                {
+                  "const": "PANEL_UNAVAILABLE",
+                  "type": "string"
+                },
+                {
+                  "const": "CONFLICT",
+                  "type": "string"
+                },
+                {
+                  "const": "NOT_AUTHORIZED",
+                  "type": "string"
+                },
+                {
+                  "const": "RESYNC_REQUIRED",
+                  "type": "string"
+                }
+              ]
+            },
+            "message": {
+              "minLength": 1,
+              "maxLength": 240,
+              "type": "string"
+            },
+            "retryable": {
+              "type": "boolean"
+            },
+            "operationId": {
+              "minLength": 1,
+              "maxLength": 128,
+              "type": "string"
+            }
+          }
+        }
+      }
+    },
+    "Event": {
+      "additionalProperties": false,
+      "type": "object",
+      "required": [
+        "version",
+        "instanceId",
+        "streamId",
+        "generation",
+        "sequence",
+        "occurredAt",
+        "observedAt",
+        "type",
+        "quality",
+        "body"
+      ],
+      "properties": {
+        "version": {
+          "const": 1,
+          "type": "number"
+        },
+        "instanceId": {
+          "minLength": 1,
+          "maxLength": 128,
+          "type": "string"
+        },
+        "streamId": {
+          "minLength": 1,
+          "maxLength": 128,
+          "type": "string"
+        },
+        "generation": {
+          "minLength": 1,
+          "maxLength": 128,
+          "type": "string"
+        },
+        "sequence": {
+          "minimum": 0,
+          "maximum": 9007199254740991,
+          "type": "integer"
+        },
+        "occurredAt": {
+          "pattern": "^\\d{4}-\\d\\d-\\d\\dT\\d\\d:\\d\\d:\\d\\d(?:\\.\\d+)?Z$",
+          "maxLength": 32,
+          "type": "string"
+        },
+        "observedAt": {
+          "pattern": "^\\d{4}-\\d\\d-\\d\\dT\\d\\d:\\d\\d:\\d\\d(?:\\.\\d+)?Z$",
+          "maxLength": 32,
+          "type": "string"
+        },
+        "type": {
+          "minLength": 1,
+          "maxLength": 128,
+          "type": "string"
+        },
+        "quality": {
+          "anyOf": [
+            {
+              "const": "CURRENT",
+              "type": "string"
+            },
+            {
+              "const": "STALE",
+              "type": "string"
+            },
+            {
+              "const": "GAP",
+              "type": "string"
+            }
+          ]
+        },
+        "body": {},
+        "operationId": {
+          "minLength": 1,
+          "maxLength": 128,
+          "type": "string"
+        }
+      }
+    }
+  }
+}

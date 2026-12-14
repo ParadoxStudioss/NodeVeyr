@@ -1,0 +1,16 @@
+{
+  "name": "@nodeveyr/panel-web",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "@nodeveyr/contracts": "0.1.0",
+    "@nodeveyr/ui": "0.1.0",
+    "react": "19.3.1",
+    "react-dom": "19.3.1"
+  },
+  "devDependencies": {
+    "@types/react": "19.3.3",
+    "@types/react-dom": "19.3.0"
+  }
+}

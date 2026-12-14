@@ -25,6 +25,9 @@ cp "$work/cert.pem" "$work/key.pem" "$work/tls/"
 # This short-lived synthetic key is mounted within the isolated test container.
 chmod 755 "$work/tls"
 chmod 644 "$work/tls/"*.pem
+openssl rand -out "$work/tls/app.key" 32
+chmod 600 "$work/tls/app.key"
+docker run --rm --network none --user 0:0 -v "$work/tls:/fixture-tls" --entrypoint chown "$image" 1000:1000 /fixture-tls/app.key
 
 status() {
   local expected=$1
@@ -41,7 +44,7 @@ status() {
 start() {
   container=$(docker run --detach --read-only --cap-drop ALL --security-opt no-new-privileges \
     --network host -v "$volume:/var/lib/nodeveyr" -v "$work/tls:/fixture-tls:ro" "$image" \
-    serve --listen 127.0.0.1:0 --tls-cert /fixture-tls/cert.pem --tls-key /fixture-tls/key.pem)
+    serve --listen 127.0.0.1:0 --tls-cert /fixture-tls/cert.pem --tls-key /fixture-tls/key.pem --app-key-file /fixture-tls/app.key)
   local logs
   for _ in {1..40}; do
     logs=$(docker logs "$container" 2>&1)
@@ -107,8 +110,10 @@ if [[ -n ${NODEVEYR_STAGE02_BROWSER_NODE:-} ]]; then
   "$NODEVEYR_STAGE02_BROWSER_NODE" tests/stage-02-claim-browser.mjs "$base" "$pin" \
     "${NODEVEYR_BROWSER_EXECUTABLE:-}" < "$work/current"
 else
-  submit 201 "$work/current" -H "Origin: $base"
+  submit 201 "$work/current" -H "Origin: $base" --cookie-jar "$work/session"
   test "$(cat "$work/response")" = '{"phase":"mfa_enrollment"}'
+  status 200 --cookie "$work/session" "$base/api/setup"
+  test "$(cat "$work/response")" = '{"phase":"mfa_enrollment","canResume":true}'
 fi
 submit 403 "$work/current" -H "Origin: $base"
 if issue "$work/claimed" 2>/dev/null; then
@@ -119,7 +124,200 @@ test ! -s "$work/claimed"
 stop
 start
 status 200 "$base/api/setup"
-test "$(cat "$work/response")" = '{"phase":"mfa_enrollment"}'
+expected_phase=mfa_enrollment
+if [[ -n ${NODEVEYR_STAGE02_BROWSER_NODE:-} ]]; then expected_phase=game_deferred; fi
+test "$(cat "$work/response")" = "{\"phase\":\"$expected_phase\"}"
+status 200 -H "X-NodeVeyr-Setup-Session: $(printf '%064d' 0)" "$base/api/setup"
+test "$(cat "$work/response")" = "{\"phase\":\"$expected_phase\"}"
+if [[ -f $work/session ]]; then
+  status 200 --cookie "$work/session" "$base/api/setup"
+  test "$(cat "$work/response")" = '{"phase":"mfa_enrollment","canResume":true}'
+  status 403 -H 'Origin: https://untrusted.invalid' -H 'Content-Type: application/json' \
+    --data-binary '{}' "$base/api/setup/resume"
+  status 403 -H "Origin: $base" -H 'Content-Type: application/json' \
+    --data-binary '{"username":"fixture.owner","password":"Wrong fixture passphrase"}' "$base/api/setup/resume"
+  status 403 -H "Origin: $base" -H 'Content-Type: application/json' \
+    --data-binary '{}' "$base/api/setup/mfa/begin"
+  status 200 --cookie "$work/session" -H "Origin: $base" -H 'Content-Type: application/json' \
+    --data-binary '{}' "$base/api/setup/mfa/begin"
+  mv "$work/response" "$work/enrollment"
+  stop
+  start
+  status 200 --cookie "$work/session" -H "Origin: $base" -H 'Content-Type: application/json' \
+    --data-binary '{}' "$base/api/setup/mfa/begin"
+  cmp -s "$work/enrollment" "$work/response"
+  node --input-type=module -e '
+    import { readFileSync } from "node:fs"
+    import { TOTP } from "otpauth"
+    const {secret} = JSON.parse(readFileSync(0, "utf8"))
+    const totp = new TOTP({secret})
+    const timestamp = Date.now()
+    process.stdout.write(JSON.stringify({
+      code: totp.generate({timestamp: timestamp - 30_000}),
+      current: totp.generate({timestamp}), next: totp.generate({timestamp: timestamp + 30_000}),
+    }))
+  ' < "$work/enrollment" > "$work/confirmation.json"
+  node -e 'const {code} = require(process.argv[1] + "/confirmation.json"); process.stdout.write(JSON.stringify({code}))' "$work" > "$work/code"
+  status 201 --cookie "$work/session" --cookie-jar "$work/verified" -H "Origin: $base" \
+    -H 'Content-Type: application/json' --data-binary @"$work/code" "$base/api/setup/mfa/confirm"
+  test "$(cat "$work/response")" = '{"phase":"secret_staging"}'
+  status 403 --cookie "$work/session" -H "Origin: $base" -H 'Content-Type: application/json' \
+    --data-binary @"$work/code" "$base/api/setup/mfa/confirm"
+  status 403 --cookie "$work/session" -H "Origin: $base" -H 'Content-Type: application/json' \
+    --data-binary '{"license":"fixture-cli_license-2026"}' "$base/api/setup/license"
+  status 200 --cookie "$work/verified" "$base/api/setup"
+  test "$(cat "$work/response")" = '{"phase":"secret_staging","canResume":true,"licenseConfigured":false}'
+  node -e 'const {current: code} = require(process.argv[1] + "/confirmation.json"); process.stdout.write(JSON.stringify({code}))' "$work" > "$work/issue-recovery"
+  status 403 --cookie "$work/session" -H "Origin: $base" -H 'Content-Type: application/json' \
+    --data-binary @"$work/issue-recovery" "$base/api/setup/recovery-codes"
+  status 403 --cookie "$work/verified" -H 'Origin: https://untrusted.invalid' -H 'Content-Type: application/json' \
+    --data-binary @"$work/issue-recovery" "$base/api/setup/recovery-codes"
+  sleep 1
+  status 201 --cookie "$work/verified" -H "Origin: $base" -H 'Content-Type: application/json' \
+    --data-binary @"$work/issue-recovery" "$base/api/setup/recovery-codes"
+  node -e '
+    const {codes} = JSON.parse(require("node:fs").readFileSync(0, "utf8"))
+    if (codes.length !== 8 || new Set(codes).size !== 8) process.exit(1)
+    process.stdout.write(JSON.stringify({
+      username: "fixture.owner", password: "Disposable fixture passphrase 17", recoveryCode: codes[0],
+    }))
+  ' < "$work/response" > "$work/recovery-resume"
+  resume() {
+    local step=$1 expected=$2
+    shift 2
+    node -e '
+      const {readFileSync} = require("node:fs")
+      const [path, step] = process.argv.slice(1)
+      const codes = JSON.parse(readFileSync(path, "utf8"))
+      process.stdout.write(JSON.stringify({
+        username: "fixture.owner", password: "Disposable fixture passphrase 17", code: codes[step],
+      }))
+    ' "$work/confirmation.json" "$step" | status "$expected" -H "Origin: $base" \
+      -H 'Content-Type: application/json' --data-binary @- "$@" "$base/api/setup/resume"
+  }
+  resume missing 403
+  sleep 1
+  resume code 403
+  sleep 1
+  resume next 201 --cookie-jar "$work/resumed"
+  status 200 --cookie "$work/verified" "$base/api/setup"
+  test "$(cat "$work/response")" = '{"phase":"secret_staging"}'
+  status 403 --cookie "$work/resumed" -H 'Origin: https://untrusted.invalid' -H 'Content-Type: application/json' \
+    --data-binary '{"license":"fixture-cli_license-2026"}' "$base/api/setup/license"
+  status 200 --cookie "$work/resumed" -H "Origin: $base" -H 'Content-Type: application/json' \
+    --data-binary '{"license":"fixture-cli_license-2026"}' "$base/api/setup/license"
+  test "$(cat "$work/response")" = '{"phase":"allocation_readiness","licenseConfigured":true}'
+  status 409 --cookie "$work/resumed" -H "Origin: $base" -H 'Content-Type: application/json' \
+    --data-binary '{"license":"fixture-overwrite"}' "$base/api/setup/license"
+  stop
+  start
+  status 200 "$base/api/setup"
+  test "$(cat "$work/response")" = '{"phase":"allocation_readiness"}'
+  status 200 --cookie "$work/resumed" "$base/api/setup"
+  test "$(cat "$work/response")" = '{"phase":"allocation_readiness","canResume":true,"licenseConfigured":true}'
+  status 403 --cookie "$work/resumed" -H 'Origin: https://untrusted.invalid' -H 'Content-Type: application/json' \
+    --data-binary '{}' "$base/api/setup/logout"
+  status 200 --cookie "$work/verified" -H "Origin: $base" -H 'Content-Type: application/json' \
+    --data-binary '{}' "$base/api/setup/logout"
+  status 200 --cookie "$work/resumed" "$base/api/setup"
+  test "$(cat "$work/response")" = '{"phase":"allocation_readiness","canResume":true,"licenseConfigured":true}'
+  status 403 "$base/api/setup/events"
+  status 403 --cookie "$work/resumed" -H 'Origin: https://untrusted.invalid' "$base/api/setup/events"
+  curl --silent --show-error --fail --no-buffer --max-time 5 --cacert "$work/cert.pem" \
+    --cookie "$work/resumed" "$base/api/setup/events" > "$work/events" &
+  stream=$!
+  for _ in {1..20}; do
+    if test -s "$work/events"; then break; fi
+    sleep .1
+  done
+  test -s "$work/events"
+  kill -0 "$stream"
+  test "$(sed -n '1p' "$work/events")" = 'event: setup'
+  test "$(sed -n '2p' "$work/events")" = 'data: {"phase":"allocation_readiness","licenseConfigured":true,"canResume":true}'
+  status 200 --cookie "$work/resumed" -H "Origin: $base" -H 'Content-Type: application/json' \
+    --data-binary '{}' "$base/api/setup/logout"
+  test "$(cat "$work/response")" = '{"signedOut":true}'
+  wait "$stream"
+  test "$(wc -l < "$work/events")" -eq 3
+  status 403 --cookie "$work/resumed" "$base/api/setup/events"
+  echo 'Passed logout revocation of an open authenticated event stream and denied stale reconnect.'
+  status 200 --cookie "$work/resumed" "$base/api/setup"
+  test "$(cat "$work/response")" = '{"phase":"allocation_readiness"}'
+  status 201 --cookie-jar "$work/recovered" -H "Origin: $base" -H 'Content-Type: application/json' \
+    --data-binary @"$work/recovery-resume" "$base/api/setup/resume"
+  sleep 1
+  status 403 -H "Origin: $base" -H 'Content-Type: application/json' \
+    --data-binary @"$work/recovery-resume" "$base/api/setup/resume"
+  status 200 --cookie "$work/recovered" "$base/api/setup"
+  test "$(cat "$work/response")" = '{"phase":"allocation_readiness","canResume":true,"licenseConfigured":true}'
+  for attempt in 1 2 3 4; do
+    sleep 1
+    status 403 -H "Origin: $base" -H 'Content-Type: application/json' \
+      --data-binary "{\"username\":\"alternate-$attempt\",\"password\":\"Wrong fixture passphrase\"}" "$base/api/setup/resume"
+  done
+  sleep 1
+  status 429 -H "Origin: $base" -H 'Content-Type: application/json' \
+    --data-binary '{"username":"fixture.owner","password":"Wrong fixture passphrase"}' "$base/api/setup/resume"
+  echo 'Passed the owner login failure budget across alternate submitted usernames.'
+  status 405 --cookie "$work/recovered" -H "Origin: $base" -H 'Content-Type: application/json' \
+    --data-binary '{}' "$base/operator/setup-recover-owner"
+  if docker exec --user 65534:65534 "$container" /opt/nodeveyr/nodeveyr setup-recover-owner --confirm > "$work/denied" 2>/dev/null; then
+    echo 'A different UID unexpectedly recovered the owner.' >&2
+    exit 1
+  fi
+  test ! -s "$work/denied"
+  if docker exec "$container" /opt/nodeveyr/nodeveyr setup-recover-owner > "$work/unconfirmed" 2>/dev/null; then
+    echo 'Owner recovery succeeded without explicit confirmation.' >&2
+    exit 1
+  fi
+  test ! -s "$work/unconfirmed"
+  status 200 --cookie "$work/recovered" "$base/api/setup"
+  test "$(cat "$work/response")" = '{"phase":"allocation_readiness","canResume":true,"licenseConfigured":true}'
+  docker exec "$container" /opt/nodeveyr/nodeveyr setup-recover-owner --confirm > "$work/local-owner"
+  status 403 --cookie "$work/recovered" "$base/api/setup/events"
+  status 403 -H "Origin: $base" -H 'Content-Type: application/json' \
+    --data-binary @"$work/recovery-resume" "$base/api/setup/resume"
+  stop
+  start
+  status 201 --cookie-jar "$work/reenroll" -H "Origin: $base" -H 'Content-Type: application/json' \
+    --data-binary @"$work/local-owner" "$base/api/setup/resume"
+  test "$(cat "$work/response")" = '{"phase":"mfa_enrollment"}'
+  status 403 --cookie "$work/reenroll" -H "Origin: $base" -H 'Content-Type: application/json' \
+    --data-binary '{}' "$base/api/setup/defer"
+  status 200 --cookie "$work/reenroll" -H "Origin: $base" -H 'Content-Type: application/json' \
+    --data-binary '{}' "$base/api/setup/mfa/begin"
+  if cmp -s "$work/enrollment" "$work/response"; then
+    echo 'Recovery retained the old authenticator.' >&2
+    exit 1
+  fi
+  node --input-type=module -e '
+    import { readFileSync } from "node:fs"
+    import { TOTP } from "otpauth"
+    const {secret} = JSON.parse(readFileSync(0, "utf8"))
+    process.stdout.write(JSON.stringify({code: new TOTP({secret}).generate()}))
+  ' < "$work/response" > "$work/new-code"
+  status 201 --cookie "$work/reenroll" --cookie-jar "$work/restored" -H "Origin: $base" \
+    -H 'Content-Type: application/json' --data-binary @"$work/new-code" "$base/api/setup/mfa/confirm"
+  test "$(cat "$work/response")" = '{"phase":"allocation_readiness"}'
+  status 200 --cookie "$work/restored" "$base/api/setup"
+  test "$(cat "$work/response")" = '{"phase":"allocation_readiness","canResume":true,"licenseConfigured":true}'
+  echo 'Passed private local recovery, previous credential revocation and license preservation after fresh MFA.'
+  status 400 --cookie "$work/restored" -H "Origin: $base" -H 'Content-Type: application/json' \
+    -H 'Idempotency-Key: defer-key-1' -H 'Idempotency-Key: defer-key-2' --data-binary '{}' "$base/api/setup/defer"
+  status 403 --cookie "$work/recovered" -H "Origin: $base" -H 'Content-Type: application/json' \
+    -H 'Idempotency-Key: defer-key-1' --data-binary '{}' "$base/api/setup/defer"
+  status 200 --cookie "$work/restored" -H "Origin: $base" -H 'Content-Type: application/json' \
+    -H 'Idempotency-Key: defer-key-1' --data-binary '{}' "$base/api/setup/defer"
+  mv "$work/response" "$work/deferred"
+  status 200 --cookie "$work/restored" -H "Origin: $base" -H 'Content-Type: application/json' \
+    -H 'Idempotency-Key: defer-key-1' --data-binary '{}' "$base/api/setup/defer"
+  cmp -s "$work/deferred" "$work/response"
+  echo 'Passed authenticated game deferral and same-key HTTPS replay.'
+  echo 'Passed origin-protected recovery code issuance, redemption after recreation and replay denial.'
+  echo 'Passed origin-bound logout and server-side revocation, with the current session protected against stale logout.'
+  echo 'Passed enrollment and post-enrollment replay denial, session rotation and masked license persistence.'
+  echo 'Passed protected setup session resumption after container recreation.'
+fi
 stop
 echo 'Passed trusted loopback TLS, workload-UID issuance, reissue, origin checks, replay rejection and persistence across two container recreations.'
 

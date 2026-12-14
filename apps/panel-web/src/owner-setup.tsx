@@ -1,12 +1,23 @@
 import { useEffect, useState, type FormEvent, type ReactNode } from 'react'
 import wordmark from '../../../branding/logos/svg/nodeveyr-horizontal-dark.svg'
 
-type Phase = 'loading' | 'owner_claim' | 'mfa_enrollment' | 'unavailable'
+type GamePhase = 'secret_staging' | 'allocation_readiness' | 'game_deferred'
+type Phase = 'loading' | 'owner_claim' | 'mfa_enrollment' | 'resume_required' | 'resume_mfa' | GamePhase | 'unavailable'
+
+function isGamePhase(phase: unknown): phase is GamePhase {
+  return phase === 'secret_staging' || phase === 'allocation_readiness' || phase === 'game_deferred'
+}
 
 const claimErrors = new Map([
   [400, 'Check the setup code, username, time zone and password.'],
   [403, 'The setup code may have expired or been replaced. Issue a new code in the server terminal.'],
   [429, 'Another claim is being processed. Try again in a moment.'],
+])
+
+const resumeErrors = new Map([
+  [400, 'Check the owner username and password.'],
+  [403, 'Check the owner credentials and use a fresh authenticator code or an unused recovery code if required.'],
+  [429, 'Wait a moment before trying again.'],
 ])
 
 export function OwnerSetup({ children }: { children: ReactNode }) {
@@ -15,6 +26,12 @@ export function OwnerSetup({ children }: { children: ReactNode }) {
   const [revision, retry] = useState(0)
   const [submitting, setSubmitting] = useState(false)
   const [message, setMessage] = useState('')
+  const [enrollmentKey, setEnrollmentKey] = useState('')
+  const [licenseConfigured, setLicenseConfigured] = useState(false)
+  const [usingRecoveryCode, setUsingRecoveryCode] = useState(false)
+  const [recoveryCodes, setRecoveryCodes] = useState<string[]>([])
+  const [stepUpRequired, setStepUpRequired] = useState(false)
+  const [changingOwner, setChangingOwner] = useState(false)
 
   useEffect(() => {
     if (!https) return
@@ -25,9 +42,15 @@ export function OwnerSetup({ children }: { children: ReactNode }) {
           cache: 'no-store', signal: AbortSignal.any([lifetime.signal, AbortSignal.timeout(3000)]),
         })
         if (!response.ok) throw new Error('Setup unavailable')
-        const { phase } = await response.json()
+        const { phase, canResume, licenseConfigured } = await response.json()
         if (!lifetime.signal.aborted) {
-          setPhase(phase === 'owner_claim' || phase === 'mfa_enrollment' ? phase : 'unavailable')
+          if (phase === 'owner_claim') setPhase(phase)
+          else if (phase === 'mfa_enrollment') setPhase(canResume === true ? phase : 'resume_required')
+          else if (isGamePhase(phase)) {
+            setLicenseConfigured(licenseConfigured === true)
+            setPhase(canResume === true ? phase : 'resume_mfa')
+          }
+          else setPhase('unavailable')
         }
       } catch {
         if (!lifetime.signal.aborted) setPhase('unavailable')
@@ -41,23 +64,216 @@ export function OwnerSetup({ children }: { children: ReactNode }) {
     event.preventDefault()
     const form = event.currentTarget
     const input = new FormData(form)
+    const resuming = phase === 'resume_required' || phase === 'resume_mfa'
     setSubmitting(true)
     setMessage('')
     try {
-      const response = await fetch('/api/setup/claim', {
+      const response = await fetch(resuming ? '/api/setup/resume' : '/api/setup/claim', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(Object.fromEntries(input)),
         signal: AbortSignal.timeout(4500),
       })
-      if (response.status === 201 && (await response.json()).phase === 'mfa_enrollment') {
+      if (response.status === 201) {
         form.reset()
-        setPhase('mfa_enrollment')
+        setUsingRecoveryCode(false)
+        setPhase('loading')
+        retry(value => value + 1)
       } else {
-        setMessage(claimErrors.get(response.status) ?? 'Setup is temporarily unavailable.')
+        const errors = resuming ? resumeErrors : claimErrors
+        setMessage(errors.get(response.status) ?? 'Setup is temporarily unavailable.')
       }
     } catch {
       setMessage('Setup could not confirm the result. Reload to check the installation before trying again.')
+    } finally {
+      setSubmitting(false)
+    }
+  }
+
+  async function generateRecoveryCodes(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault()
+    const form = event.currentTarget
+    const body = JSON.stringify(Object.fromEntries(new FormData(form)))
+    form.reset()
+    setSubmitting(true)
+    setMessage('')
+    try {
+      const response = await fetch('/api/setup/recovery-codes', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' }, body,
+        signal: AbortSignal.timeout(4500),
+      })
+      if (response.status === 201) {
+        const { codes } = await response.json()
+        if (!Array.isArray(codes) || codes.length === 0 || !codes.every(code =>
+          typeof code === 'string' && /^[a-f0-9]{32}$/.test(code))) throw new Error('Invalid recovery response')
+        setRecoveryCodes(codes)
+      } else if (response.status === 403) {
+        setPhase('loading')
+        retry(value => value + 1)
+      } else if (response.status === 400 || response.status === 429) {
+        setMessage('Wait for a fresh code in your authenticator, then try again.')
+      } else {
+        setMessage('Recovery codes are temporarily unavailable.')
+      }
+    } catch {
+      setMessage('Recovery codes could not be confirmed. Generate a fresh set if none appeared.')
+    } finally {
+      setSubmitting(false)
+    }
+  }
+
+  async function submitGameSetup(action: 'license' | 'defer', form?: HTMLFormElement) {
+    const body = form ? JSON.stringify(Object.fromEntries(new FormData(form))) : '{}'
+    form?.reset()
+    setSubmitting(true)
+    setMessage('')
+    try {
+      const response = await fetch('/api/setup/' + action, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body,
+        signal: AbortSignal.timeout(4500),
+      })
+      if (response.ok) {
+        const { phase, licenseConfigured } = await response.json()
+        if (!isGamePhase(phase)) throw new Error('Invalid setup response')
+        setPhase(phase)
+        setLicenseConfigured(licenseConfigured === true)
+      } else if (response.status === 403 || response.status === 409) {
+        const { code } = await response.json()
+        if (code === 'step_up_required') setStepUpRequired(true)
+        else {
+          setPhase('loading')
+          retry(value => value + 1)
+        }
+      } else if (response.status === 503) {
+        setMessage('Configure the server’s app credential key before saving a license.')
+      } else {
+        setMessage('The setup change could not be saved. Check the input and try again.')
+      }
+    } catch {
+      setMessage('The change could not be confirmed. Reload to check your setup progress.')
+    } finally {
+      setSubmitting(false)
+    }
+  }
+
+  async function verifySensitiveSetup(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault()
+    const form = event.currentTarget
+    const body = JSON.stringify(Object.fromEntries(new FormData(form)))
+    form.reset()
+    setSubmitting(true)
+    setMessage('')
+    try {
+      const response = await fetch('/api/setup/mfa/step-up', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' }, body,
+        signal: AbortSignal.timeout(4500),
+      })
+      if (response.status === 201) {
+        setStepUpRequired(false)
+        setMessage('Authenticator verified. Enter the FXServer license key to save it.')
+      } else if (response.status === 403) {
+        setStepUpRequired(false)
+        setPhase('loading')
+        retry(value => value + 1)
+      } else if (response.status === 400 || response.status === 429) {
+        setMessage('Wait for a fresh code in your authenticator, then try again.')
+      } else {
+        setMessage('Authenticator verification is temporarily unavailable.')
+      }
+    } catch {
+      setMessage('Verification could not be confirmed. Reload to check your setup session.')
+    } finally {
+      setSubmitting(false)
+    }
+  }
+
+  async function enroll(code?: string) {
+    setSubmitting(true)
+    setMessage('')
+    try {
+      const response = await fetch('/api/setup/mfa/' + (code ? 'confirm' : 'begin'), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: code ? JSON.stringify({ code }) : '{}',
+        signal: AbortSignal.timeout(4500),
+      })
+      if (response.status === 403) {
+        setEnrollmentKey('')
+        setPhase('resume_required')
+      } else if (response.status === 503) {
+        setMessage('Configure the server’s app credential key before enrolling an authenticator.')
+      } else if (response.status === 429) {
+        setMessage('Wait a moment before trying again.')
+      } else if (response.ok && code) {
+        setEnrollmentKey('')
+        setPhase('loading')
+        retry(value => value + 1)
+      } else if (response.ok) {
+        const { secret } = await response.json()
+        if (typeof secret !== 'string' || !/^[A-Z2-7]{32}$/.test(secret)) throw new Error('Invalid enrollment response')
+        setEnrollmentKey(secret)
+      } else {
+        setMessage(code ? 'Check the current code in your authenticator.' : 'Enrollment is temporarily unavailable.')
+      }
+    } catch {
+      setMessage('The enrollment request could not be confirmed. Reload to check your setup progress.')
+    } finally {
+      setSubmitting(false)
+    }
+  }
+
+  async function changeOwner(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault()
+    const form = event.currentTarget
+    const body = JSON.stringify(Object.fromEntries(new FormData(form)))
+    form.reset()
+    setSubmitting(true)
+    setMessage('')
+    try {
+      const response = await fetch('/api/setup/owner-credentials', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body,
+        signal: AbortSignal.timeout(4500),
+      })
+      if (response.ok || response.status === 403) {
+        setChangingOwner(false)
+        setRecoveryCodes([])
+        setPhase('loading')
+        retry(value => value + 1)
+      } else {
+        const { code } = await response.json()
+        if (code === 'password_reused') setMessage('Choose a different password.')
+        else if (code === 'invalid_code' || response.status === 429) setMessage('Try again with a fresh authenticator code.')
+        else setMessage('Check the new username and password, then try again.')
+      }
+    } catch {
+      setMessage('The change could not be confirmed. Reload to check your setup session.')
+    } finally {
+      setSubmitting(false)
+    }
+  }
+
+  async function signOut() {
+    setSubmitting(true)
+    setMessage('')
+    try {
+      const response = await fetch('/api/setup/logout', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: '{}',
+        signal: AbortSignal.timeout(4500),
+      })
+      if (!response.ok) throw new Error('Sign-out failed')
+      setEnrollmentKey('')
+      setRecoveryCodes([])
+      setStepUpRequired(false)
+      setLicenseConfigured(false)
+      setPhase(phase === 'mfa_enrollment' ? 'resume_required' : 'resume_mfa')
+    } catch {
+      setMessage('Sign-out could not be confirmed. Reload to check your session.')
     } finally {
       setSubmitting(false)
     }
@@ -68,7 +284,26 @@ export function OwnerSetup({ children }: { children: ReactNode }) {
   return <main className="setup">
     <img className="setup-brand" src={wordmark} alt="NodeVeyr" />
     <section className="card setup-card" aria-labelledby="setup-title">
-      {phase === 'owner_claim' ? <>
+      {changingOwner && isGamePhase(phase) ? <>
+        <h1 id="setup-title">Change owner credentials</h1>
+        <p>This signs the owner out, revokes recovery codes and requires a new authenticator.</p>
+        <form onSubmit={changeOwner}>
+          <fieldset disabled={submitting}>
+            <label>New username
+              <input name="username" autoComplete="username" minLength={3} maxLength={32} required />
+            </label>
+            <label>New password
+              <input name="password" type="password" autoComplete="new-password" minLength={15} maxLength={256} required />
+            </label>
+            <label>Fresh authenticator code
+              <input name="code" inputMode="numeric" pattern="[0-9]{6}" autoComplete="one-time-code" required />
+            </label>
+            <button type="submit" className="secondary">Replace owner credentials</button>
+            <button type="button" className="secondary" onClick={() => { setChangingOwner(false); setMessage('') }}>Cancel</button>
+          </fieldset>
+          {message && <p role="alert">{message}</p>}
+        </form>
+      </> : phase === 'owner_claim' ? <>
         <h1 id="setup-title">Create the owner account</h1>
         <p>Run <code>nodeveyr setup-claim</code> as the server’s workload user to get a setup code. It expires in 15 minutes.</p>
         <form onSubmit={submit}>
@@ -94,11 +329,109 @@ export function OwnerSetup({ children }: { children: ReactNode }) {
         </form>
       </> : phase === 'mfa_enrollment' ? <>
         <h1 id="setup-title">Owner account created</h1>
-        <p>Multi-factor authentication enrollment is the next setup step.</p>
+        <p>Set up an authenticator app to protect the owner account.</p>
+        {enrollmentKey ? <form onSubmit={event => {
+          event.preventDefault()
+          const form = event.currentTarget
+          const code = String(new FormData(form).get('code') ?? '')
+          form.reset()
+          void enroll(code)
+        }}>
+          <fieldset disabled={submitting}>
+            <label>Authenticator setup key
+              <input type="text" readOnly value={enrollmentKey} autoComplete="off" spellCheck={false} />
+            </label>
+            <label>Authenticator code
+              <input name="code" type="text" inputMode="numeric" pattern="[0-9]{6}" autoComplete="one-time-code" required />
+            </label>
+            <button type="submit" className="secondary">Confirm authenticator</button>
+          </fieldset>
+        </form> : <button type="button" className="secondary" disabled={submitting} onClick={() => void enroll()}>Set up authenticator</button>}
+        {message && <p role="alert">{message}</p>}
+      </> : phase === 'secret_staging' ? <>
+        <h1 id="setup-title">Authenticator enrolled</h1>
+        {stepUpRequired ? <form onSubmit={verifySensitiveSetup}>
+          <fieldset disabled={submitting}>
+            <p>Verify your authenticator before saving the FXServer license key.</p>
+            <label>Authenticator verification code
+              <input name="code" type="text" inputMode="numeric" pattern="[0-9]{6}" autoComplete="one-time-code" required />
+            </label>
+            <button type="submit" className="secondary">Verify authenticator</button>
+            <button type="button" className="secondary" onClick={() => { setStepUpRequired(false); setMessage('') }}>Cancel verification</button>
+          </fieldset>
+          {message && <p role="alert">{message}</p>}
+        </form> : <form onSubmit={event => {
+          event.preventDefault()
+          void submitGameSetup('license', event.currentTarget)
+        }}>
+          <fieldset disabled={submitting}>
+            <label>FXServer license key
+              <input name="license" type="password" autoComplete="off" maxLength={256} pattern="[A-Za-z0-9_\x2D]+" required />
+            </label>
+            <button type="submit" className="secondary">Save license</button>
+            <button type="button" className="secondary" onClick={() => void submitGameSetup('defer')}>Set up the game later</button>
+          </fieldset>
+          {message && <p role="alert">{message}</p>}
+        </form>}
+      </> : phase === 'allocation_readiness' || phase === 'game_deferred' ? <>
+        <h1 id="setup-title">{phase === 'game_deferred' ? 'Game setup deferred' : 'Game allocations pending'}</h1>
+        <p>{licenseConfigured ? 'FXServer license saved.' : 'FXServer license pending.'}</p>
+        {phase === 'allocation_readiness' &&
+          <button type="button" className="secondary" disabled={submitting} onClick={() => void submitGameSetup('defer')}>Set up the game later</button>}
+        {message && <p role="alert">{message}</p>}
+      </> : phase === 'resume_required' || phase === 'resume_mfa' ? <>
+        <h1 id="setup-title">Owner setup requires authorization</h1>
+        <p>Sign in as the owner to continue setup.</p>
+        <form onSubmit={submit}>
+          <fieldset disabled={submitting}>
+            <label>Username
+              <input name="username" autoComplete="username" minLength={3} maxLength={32} required />
+            </label>
+            <label>Password
+              <input name="password" type="password" autoComplete="current-password" minLength={15} maxLength={256} required />
+            </label>
+            {phase === 'resume_mfa' && <>
+              {usingRecoveryCode ? <label>Recovery code
+                <input name="recoveryCode" type="password" pattern="[0-9a-f]{32}" autoComplete="off" required />
+              </label> : <label>Authenticator code
+                <input name="code" type="text" inputMode="numeric" pattern="[0-9]{6}" autoComplete="one-time-code" required />
+              </label>}
+              <button type="button" className="secondary" onClick={() => {
+                setUsingRecoveryCode(value => !value)
+                setMessage('')
+              }}>{usingRecoveryCode ? 'Use an authenticator code' : 'Use a recovery code'}</button>
+            </>}
+            <button type="submit" className="secondary">{submitting ? 'Verifying…' : 'Resume owner setup'}</button>
+          </fieldset>
+          {message && <p role="alert">{message}</p>}
+        </form>
       </> : phase === 'unavailable' ? <>
         <h1 id="setup-title">Setup unavailable</h1>
         <button type="button" className="secondary" onClick={() => { setPhase('loading'); retry(value => value + 1) }}>Try again</button>
       </> : <h1 id="setup-title" role="status">Loading setup…</h1>}
+      {isGamePhase(phase) && !changingOwner && <details>
+        <summary>Recovery codes</summary>
+        {recoveryCodes.length ? <>
+          <p>Save these codes somewhere secure. Each code works once and this is the only time they are shown.</p>
+          <ul>{recoveryCodes.map(code => <li key={code}><code style={{ overflowWrap: 'anywhere' }}>{code}</code></li>)}</ul>
+          <button type="button" className="secondary" onClick={() => setRecoveryCodes([])}>Hide recovery codes</button>
+        </> : <form onSubmit={generateRecoveryCodes}>
+          <fieldset disabled={submitting}>
+            <p>Generating a new set replaces every unused recovery code.</p>
+            <label>Fresh authenticator code
+              <input name="code" type="text" inputMode="numeric" pattern="[0-9]{6}" autoComplete="one-time-code" required />
+            </label>
+            <button type="submit" className="secondary">Generate recovery codes</button>
+          </fieldset>
+        </form>}
+      </details>}
+      {isGamePhase(phase) && !changingOwner &&
+        <button type="button" className="secondary" disabled={submitting} onClick={() => {
+          setChangingOwner(true)
+          setMessage('')
+        }}>Change owner credentials</button>}
+      {!changingOwner && (phase === 'mfa_enrollment' || isGamePhase(phase)) &&
+        <button type="button" className="secondary" disabled={submitting} onClick={() => void signOut()}>Sign out</button>}
     </section>
   </main>
 }

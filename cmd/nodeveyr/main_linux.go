@@ -38,11 +38,15 @@ func main() {
 }
 
 func run(args []string) error {
-	if len(args) == 0 || (args[0] != "serve" && args[0] != "doctor" && args[0] != "setup-claim") {
-		return errors.New("usage: nodeveyr {serve|doctor|setup-claim} [--data path] [--listen address] [--tls-cert path --tls-key path] [--min-free-bytes bytes]")
+	if len(args) == 0 {
+		return errors.New("usage: nodeveyr {serve|doctor|setup-claim|setup-recover-owner}")
 	}
-	if args[0] == "setup-claim" {
-		return printSetupClaim(args[1:])
+	switch args[0] {
+	case "setup-claim", "setup-recover-owner":
+		return runSetupOperator(args[0], args[1:])
+	case "serve", "doctor":
+	default:
+		return errors.New("usage: nodeveyr {serve|doctor|setup-claim|setup-recover-owner}")
 	}
 	executable, err := os.Executable()
 	if err != nil {
@@ -54,6 +58,7 @@ func run(args []string) error {
 	listen := options.String("listen", "127.0.0.1:8080", "loopback-only browser listener")
 	certPath := options.String("tls-cert", "", "PEM certificate for the loopback HTTPS listener")
 	keyPath := options.String("tls-key", "", "PEM key for the loopback HTTPS listener")
+	appKeyPath := options.String("app-key-file", "", "32-byte app credential key readable only by the workload user")
 	minFree := options.Uint64("min-free-bytes", defaultReserve, "required bytes available on the data volume")
 	if err := options.Parse(args[1:]); err != nil {
 		return err
@@ -106,7 +111,7 @@ func run(args []string) error {
 		return bootstrap.Failure{Code: "LISTEN_UNAVAILABLE", Message: "Choose an unused loopback address and port."}
 	}
 	defer listener.Close()
-	panel, err := core.StartPanel(instance.Root, entry, os.Stderr)
+	panel, err := core.StartPanel(instance.Root, instance.ID, entry, *appKeyPath, os.Stderr)
 	if err != nil {
 		return bootstrap.Failure{Code: "PANEL_START", Message: "Check that the package can launch and its data path fits a Unix socket."}
 	}

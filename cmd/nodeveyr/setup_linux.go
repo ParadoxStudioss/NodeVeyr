@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"flag"
+	"fmt"
 	"io"
 	"mime"
 	"net"
@@ -19,40 +20,181 @@ import (
 	"nodeveyr.local/core/internal/core"
 )
 
-const setupBodyLimit = 2048
+const (
+	setupBodyLimit     = 2048
+	setupSessionCookie = "__Host-NodeVeyr-Setup"
+)
 
 var setupToken = regexp.MustCompile(`^[a-f0-9]{64}$`)
+var recoveredUsername = regexp.MustCompile(`^[a-z0-9._-]{3,32}$`)
+var recoveredPassword = regexp.MustCompile(`^[A-Za-z0-9_-]{32}$`)
+var setupIdempotencyKey = regexp.MustCompile(`^[A-Za-z0-9._-]{8,128}$`)
 
 func registerSetupRoutes(mux *http.ServeMux, panel *core.Panel, authority string) {
+	openStreams := make(chan struct{}, 4)
+	mux.HandleFunc("GET /api/setup/events", func(w http.ResponseWriter, r *http.Request) {
+		origin := r.Header.Values("Origin")
+		if r.TLS == nil || r.Host != authority || r.URL.RawQuery != "" || len(origin) > 1 ||
+			(len(origin) == 1 && origin[0] != "https://"+authority) {
+			reply(w, http.StatusForbidden, map[string]any{"code": "setup_origin"})
+			return
+		}
+		token := setupSession(r)
+		if token == "" {
+			reply(w, http.StatusForbidden, map[string]any{"code": "setup_session_required"})
+			return
+		}
+		select {
+		case openStreams <- struct{}{}:
+			defer func() { <-openStreams }()
+		default:
+			reply(w, http.StatusTooManyRequests, map[string]any{"code": "busy"})
+			return
+		}
+		streamSetupEvents(w, r, panel, token)
+	})
 	mux.HandleFunc("GET /api/setup", func(w http.ResponseWriter, r *http.Request) {
 		if r.TLS == nil || r.Host != authority || r.URL.RawQuery != "" {
 			reply(w, http.StatusForbidden, map[string]any{"code": "setup_origin"})
 			return
 		}
-		response, err := panel.SetupPhase(r.Context())
+		response, err := panel.SetupPhase(r.Context(), setupSession(r))
 		writeSetupResponse(w, response, err)
 	})
-	mux.HandleFunc("POST /api/setup/claim", func(w http.ResponseWriter, r *http.Request) {
-		origin := r.Header.Values("Origin")
-		if r.TLS == nil || r.Host != authority || r.URL.RawQuery != "" ||
-			len(origin) != 1 || origin[0] != "https://"+authority {
-			reply(w, http.StatusForbidden, map[string]any{"code": "setup_origin"})
+	registerSetupSubmission := func(path string, issuesSession bool) {
+		mux.HandleFunc("POST /api"+path, func(w http.ResponseWriter, r *http.Request) {
+			origin := r.Header.Values("Origin")
+			if r.TLS == nil || r.Host != authority || r.URL.RawQuery != "" ||
+				len(origin) != 1 || origin[0] != "https://"+authority {
+				reply(w, http.StatusForbidden, map[string]any{"code": "setup_origin"})
+				return
+			}
+			contentType, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
+			if err != nil || contentType != "application/json" {
+				reply(w, http.StatusUnsupportedMediaType, map[string]any{"code": "setup_content_type"})
+				return
+			}
+			body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, setupBodyLimit))
+			if err != nil {
+				reply(w, http.StatusBadRequest, map[string]any{"code": "invalid_request"})
+				return
+			}
+			defer clear(body)
+			key := ""
+			if keys := r.Header.Values("Idempotency-Key"); path == "/setup/defer" && len(keys) > 0 {
+				if len(keys) != 1 || !setupIdempotencyKey.MatchString(keys[0]) {
+					reply(w, http.StatusBadRequest, map[string]any{"code": "invalid_idempotency_key"})
+					return
+				}
+				key = keys[0]
+			}
+			response, err := panel.SubmitSetup(r.Context(), path, setupSession(r), key, bytes.NewReader(body))
+			if issuesSession && err == nil && response.StatusCode == http.StatusCreated {
+				session := response.Header.Get("X-NodeVeyr-Setup-Session")
+				if !setupToken.MatchString(session) {
+					response.Body.Close()
+					reply(w, http.StatusServiceUnavailable, map[string]any{"code": "setup_unavailable"})
+					return
+				}
+				http.SetCookie(w, &http.Cookie{
+					Name: setupSessionCookie, Value: session, Path: "/",
+					Secure: true, HttpOnly: true, SameSite: http.SameSiteStrictMode,
+				})
+			}
+			if (path == "/setup/logout" || path == "/setup/owner-credentials") &&
+				err == nil && response.StatusCode == http.StatusOK {
+				http.SetCookie(w, &http.Cookie{
+					Name: setupSessionCookie, Path: "/", MaxAge: -1,
+					Secure: true, HttpOnly: true, SameSite: http.SameSiteStrictMode,
+				})
+			}
+			writeSetupResponse(w, response, err)
+		})
+	}
+	registerSetupSubmission("/setup/claim", true)
+	registerSetupSubmission("/setup/resume", true)
+	registerSetupSubmission("/setup/mfa/begin", false)
+	registerSetupSubmission("/setup/mfa/confirm", true)
+	registerSetupSubmission("/setup/mfa/step-up", true)
+	registerSetupSubmission("/setup/recovery-codes", false)
+	registerSetupSubmission("/setup/owner-credentials", false)
+	registerSetupSubmission("/setup/license", false)
+	registerSetupSubmission("/setup/defer", false)
+	registerSetupSubmission("/setup/logout", false)
+}
+
+func streamSetupEvents(w http.ResponseWriter, r *http.Request, panel *core.Panel, token string) {
+	// Leave time for the response to close before the listener's write deadline.
+	ctx, cancel := context.WithTimeout(r.Context(), 8*time.Second)
+	defer cancel()
+	ticker := time.NewTicker(500 * time.Millisecond)
+	defer ticker.Stop()
+	controller := http.NewResponseController(w)
+	var previous string
+	for {
+		state, status := setupEventSnapshot(ctx, panel, token)
+		if status != http.StatusOK {
+			if previous == "" {
+				code := "setup_unavailable"
+				if status == http.StatusForbidden {
+					code = "setup_session_required"
+				}
+				reply(w, status, map[string]any{"code": code})
+			}
 			return
 		}
-		contentType, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
-		if err != nil || contentType != "application/json" {
-			reply(w, http.StatusUnsupportedMediaType, map[string]any{"code": "setup_content_type"})
-			return
+		if state != previous {
+			if previous == "" {
+				w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
+				w.Header().Set("Cache-Control", "no-store")
+			}
+			if _, err := fmt.Fprintf(w, "event: setup\ndata: %s\n\n", state); err != nil {
+				return
+			}
+			if err := controller.Flush(); err != nil {
+				return
+			}
+			previous = state
 		}
-		body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, setupBodyLimit))
-		if err != nil {
-			reply(w, http.StatusBadRequest, map[string]any{"code": "invalid_request"})
+		select {
+		case <-ctx.Done():
 			return
+		case <-ticker.C:
 		}
-		defer clear(body)
-		response, err := panel.ClaimOwner(r.Context(), bytes.NewReader(body))
-		writeSetupResponse(w, response, err)
-	})
+	}
+}
+
+func setupEventSnapshot(ctx context.Context, panel *core.Panel, token string) (string, int) {
+	response, err := panel.SetupPhase(ctx, token)
+	if err != nil {
+		return "", http.StatusServiceUnavailable
+	}
+	defer response.Body.Close()
+	var snapshot struct {
+		Phase             string `json:"phase"`
+		LicenseConfigured bool   `json:"licenseConfigured"`
+		CanResume         bool   `json:"canResume"`
+	}
+	if response.StatusCode != http.StatusOK ||
+		json.NewDecoder(io.LimitReader(response.Body, setupBodyLimit)).Decode(&snapshot) != nil {
+		return "", http.StatusServiceUnavailable
+	}
+	if !snapshot.CanResume || snapshot.Phase == "" {
+		return "", http.StatusForbidden
+	}
+	state, err := json.Marshal(snapshot)
+	if err != nil {
+		return "", http.StatusServiceUnavailable
+	}
+	return string(state), http.StatusOK
+}
+
+func setupSession(r *http.Request) string {
+	cookies := r.CookiesNamed(setupSessionCookie)
+	if len(cookies) == 1 && setupToken.MatchString(cookies[0].Value) {
+		return cookies[0].Value
+	}
+	return ""
 }
 
 func operatorPath(data string) string {
@@ -94,6 +236,10 @@ func startSetupOperator(data string, panel *core.Panel) (*http.Server, error) {
 		response, err := panel.IssueClaim(r.Context())
 		writeSetupResponse(w, response, err)
 	})
+	mux.HandleFunc("POST /recover-owner", func(w http.ResponseWriter, r *http.Request) {
+		response, err := panel.RecoverOwner(r.Context())
+		writeSetupResponse(w, response, err)
+	})
 	server := &http.Server{
 		Handler: mux, ReadHeaderTimeout: time.Second, ReadTimeout: time.Second,
 		WriteTimeout: 2 * time.Second, MaxHeaderBytes: 2048,
@@ -121,20 +267,29 @@ func writeSetupResponse(w http.ResponseWriter, response *http.Response, err erro
 	reply(w, http.StatusServiceUnavailable, map[string]any{"code": "setup_unavailable"})
 }
 
-func printSetupClaim(args []string) error {
-	options := flag.NewFlagSet("setup-claim", flag.ContinueOnError)
+func runSetupOperator(command string, args []string) error {
+	options := flag.NewFlagSet(command, flag.ContinueOnError)
 	data := options.String("data", envOr("NODEVEYR_DATA", "/var/lib/nodeveyr"), "running instance data directory")
+	endpoint := "claim"
+	confirm := false
+	if command == "setup-recover-owner" {
+		endpoint = "recover-owner"
+		options.BoolVar(&confirm, "confirm", false, "replace the owner password and require fresh MFA enrollment")
+	}
 	if err := options.Parse(args); err != nil {
 		return err
 	}
 	if options.NArg() != 0 || !filepath.IsAbs(*data) {
-		return errors.New("usage: nodeveyr setup-claim [--data absolute-path]")
+		return fmt.Errorf("run nodeveyr %s --help for usage", command)
+	}
+	if endpoint == "recover-owner" && !confirm {
+		return errors.New("setup-recover-owner requires --confirm to revoke the owner's existing credentials")
 	}
 	path := operatorPath(*data)
 	info, err := os.Lstat(path)
 	if err != nil || info.Mode()&os.ModeSocket == 0 || info.Mode().Perm() != 0o600 ||
 		os.Geteuid() == 0 || int(info.Sys().(*syscall.Stat_t).Uid) != os.Geteuid() {
-		return errors.New("run setup-claim as the workload UID while the HTTPS instance is ready")
+		return fmt.Errorf("run %s as the workload UID while the HTTPS instance is ready", command)
 	}
 	transport := &http.Transport{
 		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
@@ -143,11 +298,14 @@ func printSetupClaim(args []string) error {
 	}
 	defer transport.CloseIdleConnections()
 	client := &http.Client{Transport: transport, Timeout: 2 * time.Second}
-	response, err := client.Post("http://operator.local/claim", "", nil)
+	response, err := client.Post("http://operator.local/"+endpoint, "", nil)
 	if err != nil {
 		return errors.New("the local setup operator is unavailable")
 	}
 	defer response.Body.Close()
+	if endpoint == "recover-owner" {
+		return printRecoveredOwner(response)
+	}
 	if response.StatusCode == http.StatusConflict {
 		return errors.New("this installation already has an owner")
 	}
@@ -161,4 +319,17 @@ func printSetupClaim(args []string) error {
 		return errors.New("the local setup operator could not issue a claim")
 	}
 	return json.NewEncoder(os.Stdout).Encode(claim)
+}
+
+func printRecoveredOwner(response *http.Response) error {
+	var owner struct {
+		Username string `json:"username"`
+		Password string `json:"password"`
+	}
+	if response.StatusCode != http.StatusCreated ||
+		json.NewDecoder(io.LimitReader(response.Body, setupBodyLimit)).Decode(&owner) != nil ||
+		!recoveredUsername.MatchString(owner.Username) || !recoveredPassword.MatchString(owner.Password) {
+		return errors.New("owner recovery could not be confirmed; check that the owner and app credential key are configured")
+	}
+	return json.NewEncoder(os.Stdout).Encode(owner)
 }

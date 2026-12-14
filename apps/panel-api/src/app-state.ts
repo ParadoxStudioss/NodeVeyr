@@ -2,7 +2,7 @@ import { lstatSync, mkdirSync, realpathSync } from 'node:fs'
 import { isAbsolute, join } from 'node:path'
 import { SetupStore } from './setup-store.ts'
 
-export function openAppState(root: string): SetupStore {
+export function openAppState(root: string, instanceId: string): SetupStore {
   const uid = process.geteuid?.()
   if (!uid || !isAbsolute(root) || root === '/' || realpathSync(root) !== root) {
     throw new Error('Invalid Panel data root')
@@ -33,5 +33,5 @@ export function openAppState(root: string): SetupStore {
       throw new Error('Unsafe Panel database file')
     }
   }
-  return new SetupStore(database)
+  return new SetupStore(database, Date.now, instanceId)
 }

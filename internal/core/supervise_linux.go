@@ -25,7 +25,7 @@ type Panel struct {
 	transport *http.Transport
 }
 
-func StartPanel(dataRoot, entry string, log io.Writer) (*Panel, error) {
+func StartPanel(dataRoot, instanceID, entry, appKeyPath string, log io.Writer) (*Panel, error) {
 	key := make([]byte, 32)
 	rand.Read(key)
 	socket := filepath.Join(dataRoot, "run", hex.EncodeToString(key[:8])+".sock")
@@ -47,6 +47,10 @@ func StartPanel(dataRoot, entry string, log io.Writer) (*Panel, error) {
 	p.cmd.Env = []string{
 		"NODE_ENV=production", "TZ=UTC", "NODEVEYR_PANEL_SOCKET=" + socket,
 		"NODEVEYR_PANEL_TOKEN=" + p.token, "NODEVEYR_PANEL_DATA=" + dataRoot,
+		"NODEVEYR_PANEL_INSTANCE=" + instanceID,
+	}
+	if appKeyPath != "" {
+		p.cmd.Env = append(p.cmd.Env, "NODEVEYR_PANEL_APP_KEY="+appKeyPath)
 	}
 	p.cmd.Dir = filepath.Dir(entry)
 	p.cmd.Stdout, p.cmd.Stderr = log, log
@@ -75,19 +79,45 @@ func (p *Panel) Ready(ctx context.Context) (PanelReady, error) {
 	return DecodePanelReady(response.Body)
 }
 
-func (p *Panel) SetupPhase(ctx context.Context) (*http.Response, error) {
-	return p.request(ctx, http.MethodGet, "/setup", nil)
+func (p *Panel) SetupPhase(ctx context.Context, session string) (*http.Response, error) {
+	return p.setupRequest(ctx, http.MethodGet, "/setup", session, "", nil)
 }
 
-func (p *Panel) ClaimOwner(ctx context.Context, body io.Reader) (*http.Response, error) {
-	return p.request(ctx, http.MethodPost, "/setup/claim", body)
+func (p *Panel) SubmitSetup(ctx context.Context, path, session, idempotencyKey string, body io.Reader) (*http.Response, error) {
+	return p.setupRequest(ctx, http.MethodPost, path, session, idempotencyKey, body)
+}
+
+func (p *Panel) setupRequest(ctx context.Context, method, path, session, idempotencyKey string, body io.Reader) (*http.Response, error) {
+	request, err := p.newRequest(ctx, method, path, body)
+	if err != nil {
+		return nil, err
+	}
+	if session != "" {
+		request.Header.Set("X-NodeVeyr-Setup-Session", session)
+	}
+	if idempotencyKey != "" {
+		request.Header.Set("Idempotency-Key", idempotencyKey)
+	}
+	return p.client.Do(request)
 }
 
 func (p *Panel) IssueClaim(ctx context.Context) (*http.Response, error) {
 	return p.request(ctx, http.MethodPost, "/operator/setup-claim", nil)
 }
 
+func (p *Panel) RecoverOwner(ctx context.Context) (*http.Response, error) {
+	return p.request(ctx, http.MethodPost, "/operator/setup-recover-owner", nil)
+}
+
 func (p *Panel) request(ctx context.Context, method, path string, body io.Reader) (*http.Response, error) {
+	request, err := p.newRequest(ctx, method, path, body)
+	if err != nil {
+		return nil, err
+	}
+	return p.client.Do(request)
+}
+
+func (p *Panel) newRequest(ctx context.Context, method, path string, body io.Reader) (*http.Request, error) {
 	request, err := http.NewRequestWithContext(ctx, method, "http://panel.local"+path, body)
 	if err != nil {
 		return nil, err
@@ -96,7 +126,7 @@ func (p *Panel) request(ctx context.Context, method, path string, body io.Reader
 	if body != nil {
 		request.Header.Set("Content-Type", "application/json")
 	}
-	return p.client.Do(request)
+	return request, nil
 }
 
 func (p *Panel) Close() {

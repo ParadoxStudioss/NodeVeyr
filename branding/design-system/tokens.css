@@ -1,0 +1,43 @@
+:root {
+  --nv-background: #0B1018;
+  --nv-surface: #151D29;
+  --nv-surfaceRaised: #1C2837;
+  --nv-border: #263344;
+  --nv-brand: #52D6BA;
+  --nv-accent: #818CF8;
+  --nv-text: #F0F6FF;
+  --nv-muted: #94A3B8;
+  --nv-success: #52D6BA;
+  --nv-warning: #F5C675;
+  --nv-danger: #FF747C;
+  --nv-info: #6DB8F5;
+  --nv-lightBackground: #F4F7FA;
+  --nv-lightInk: #142333;
+  --nv-lightBrand: #087B69;
+  --nv-font-heading: Space Grotesk, Inter, system-ui, sans-serif;
+  --nv-font-body: Inter, system-ui, sans-serif;
+  --nv-font-mono: JetBrains Mono, ui-monospace, monospace;
+  --nv-space-1: 4px;
+  --nv-space-2: 8px;
+  --nv-space-3: 12px;
+  --nv-space-4: 16px;
+  --nv-space-5: 20px;
+  --nv-space-6: 24px;
+  --nv-space-8: 32px;
+  --nv-space-10: 40px;
+  --nv-space-12: 48px;
+  --nv-radius-control: 8px;
+  --nv-radius-panel: 14px;
+  --nv-radius-modal: 20px;
+  --nv-radius-pill: 999px;
+  --nv-motion-instant: 80ms;
+  --nv-motion-micro: 140ms;
+  --nv-motion-normal: 220ms;
+  --nv-motion-drawer: 320ms;
+  --nv-motion-layout: 380ms;
+  --nv-motion-emphasis: 460ms;
+  --nv-motion-reducedMotion: 0ms;
+  --nv-ease: cubic-bezier(.22,1,.36,1);
+  --nv-exit: cubic-bezier(.4,0,1,1);
+}
+@media (prefers-reduced-motion: reduce) { :root { --nv-motion-micro: 0ms; --nv-motion-normal: 0ms; --nv-motion-drawer: 0ms; --nv-motion-layout: 0ms; --nv-motion-emphasis: 0ms; } }

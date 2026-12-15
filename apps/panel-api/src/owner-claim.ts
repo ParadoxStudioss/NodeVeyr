@@ -100,6 +100,7 @@ export class OwnerClaim {
     token: string,
     input: { username: string, password: string },
     verify: Parameters<SetupStore['changeOwnerCredentials']>[4],
+    request?: Parameters<SetupStore['changeOwnerCredentials']>[5],
   ) {
     const now = this.now()
     const owner = this.store.setupOwner()
@@ -113,7 +114,9 @@ export class OwnerClaim {
           message.length > 256 || message.toString('utf8') !== input.password) return 'invalid_input'
       if (await verifyPassword(message, owner.verifier)) return 'password_reused'
       const verifier = await hashPassword(message)
-      const result = this.store.changeOwnerCredentials(token, owner.verifier, input.username.toLowerCase(), verifier, verify)
+      const result = this.store.changeOwnerCredentials(
+        token, owner.verifier, input.username.toLowerCase(), verifier, verify, request,
+      )
       if (result === 'changed') {
         this.nextResumeAt = 0
         this.resumeFailures = 0

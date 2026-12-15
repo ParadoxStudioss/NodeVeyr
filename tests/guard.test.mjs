@@ -18,6 +18,9 @@ test('Guard scopes actions to the trusted role, tenant, node, resource and grant
     [staff, 'setup.snapshot.read', installation, 'allowed'],
     [{ ...staff, grants: [] }, 'setup.snapshot.read', installation, 'denied'],
     [{ ...staff, role: 'unknown' }, 'setup.snapshot.read', installation, 'denied'],
+    [owner, 'setup.audit.read', installation, 'allowed'],
+    [{ ...staff, grants: [{ action: 'setup.audit.read', target: installation }] }, 'setup.audit.read', installation, 'denied'],
+    [owner, 'setup.audit.read', { ...installation, node: 'node-b' }, 'denied'],
     [staff, 'setup.defer', installation, 'denied'],
     [{ ...staff, grants: [{ action: 'setup.license.write', target: license }] }, 'setup.license.write', license, 'denied'],
     [owner, 'unknown', installation, 'denied'],
@@ -39,4 +42,7 @@ test('Guard distinguishes recent step-up from a challenge consumed for the opera
   assert.equal(decideGuard(owner, 'setup.license.write', license, 'recent').code, 'allowed')
   assert.equal(decideGuard(owner, 'owner.credentials.write', installation, 'recent').code, 'step_up_required')
   assert.equal(decideGuard(owner, 'owner.credentials.write', installation, 'fresh').code, 'allowed')
+  assert.equal(decideGuard(owner, 'setup.staff.invite', installation, 'recent').code, 'reason_required')
+  assert.equal(decideGuard(owner, 'setup.staff.invite', installation, 'recent', 'setup_support').code, 'allowed')
+  assert.equal(decideGuard(staff, 'setup.staff.invite', installation, 'recent', 'setup_support').code, 'denied')
 })

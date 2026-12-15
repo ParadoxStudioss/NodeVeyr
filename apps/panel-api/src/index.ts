@@ -1,4 +1,4 @@
-import { timingSafeEqual } from 'node:crypto'
+import { createHmac, timingSafeEqual } from 'node:crypto'
 import { chmod } from 'node:fs/promises'
 import { DatabaseSync } from 'node:sqlite'
 import Fastify from 'fastify'
@@ -8,7 +8,10 @@ import { openAppState } from './app-state.ts'
 import { OwnerClaim } from './owner-claim.ts'
 import { OwnerEnrollment } from './owner-enrollment.ts'
 import { readCredentialKey, sealCredential } from './credential-envelope.ts'
-import { recoveryCodePattern } from './setup-store.ts'
+import { privacyDomains, recoveryCodePattern, type PrivacyRequest } from './setup-store.ts'
+import { guardHeadFormat, type GuardCheckpoint } from './guard-audit.ts'
+import { attachStaffEvents } from './staff-events.ts'
+import { staffInviteReasons, type StaffInviteReason } from './guard.ts'
 
 interface Credentials {
   username: string
@@ -23,6 +26,12 @@ interface ClaimInput extends Credentials {
 interface ResumeInput extends Credentials {
   code?: string
   recoveryCode?: string
+}
+
+const idempotencyKeySyntax = /^[A-Za-z0-9._-]{8,128}$/
+
+function validIdempotencyKey(key: string | string[] | undefined): key is string | undefined {
+  return key === undefined || (typeof key === 'string' && idempotencyKeySyntax.test(key))
 }
 
 const codeProperty = { type: 'string', pattern: '^[0-9]{6}$' }
@@ -66,16 +75,20 @@ async function start() {
     logger: false, bodyLimit: 2048, requestTimeout: 2000, connectionTimeout: 5000,
     ajv: { customOptions: { coerceTypes: false, removeAdditional: false } },
   })
-  panel.addHook('onRequest', async (request, reply) => {
+  const authorizedPanel = (request: { headers: { authorization?: string } }) => {
     const received = Buffer.from(request.headers.authorization ?? '')
-    if (received.length !== expected.length || !timingSafeEqual(received, expected)) return reply.code(404).send()
+    return received.length === expected.length && timingSafeEqual(received, expected)
+  }
+  panel.addHook('onRequest', async (request, reply) => {
+    if (!authorizedPanel(request)) return reply.code(404).send()
     reply.header('Cache-Control', 'no-store')
   })
   panel.get('/ready', () => readiness)
   process.umask(0o077)
   const keyPath = process.env.NODEVEYR_PANEL_APP_KEY
   const key = keyPath ? readCredentialKey(keyPath) : null
-  const appState = openAppState(dataRoot, instanceId)
+  const appState = openAppState(dataRoot, instanceId, key)
+  const closeStaffEvents = attachStaffEvents(panel.server, authorizedPanel, appState)
   const ownerClaim = new OwnerClaim(appState)
   const enrollment = key ? new OwnerEnrollment(appState, key) : null
   panel.get('/setup', request => {
@@ -179,10 +192,20 @@ async function start() {
     if (typeof token !== 'string' || !appState.hasSetupSession(token, true)) {
       return reply.code(403).send({ code: 'setup_session_required' })
     }
-    if (!enrollment) return reply.code(503).send({ code: 'app_key_required' })
-    const result = await ownerClaim.changeCredentials(token, request.body, enrollment.verifier(request.body.code))
+    if (!enrollment || !key) return reply.code(503).send({ code: 'app_key_required' })
+    const idempotencyKey = request.headers['idempotency-key']
+    if (!validIdempotencyKey(idempotencyKey)) {
+      return reply.code(400).send({ code: 'invalid_idempotency_key' })
+    }
+    const guardRequest = idempotencyKey ? {
+      key: idempotencyKey,
+      fingerprint: createHmac('sha256', key).update('nodeveyr:owner-credentials-request:v1\0')
+        .update(JSON.stringify([request.body.username.toLowerCase(), request.body.password])).digest('hex'),
+    } : undefined
+    const result = await ownerClaim.changeCredentials(token, request.body, enrollment.verifier(request.body.code), guardRequest)
     switch (result) {
       case 'changed': return reply.send({ phase: 'mfa_enrollment' })
+      case 'operation_conflict': return reply.code(409).send({ code: result })
       case 'unauthorized': return reply.code(403).send({ code: 'setup_session_required' })
       case 'busy': return reply.code(429).send({ code: result })
       default: return reply.code(400).send({ code: result })
@@ -258,12 +281,20 @@ async function start() {
       return reply.code(403).send({ code: 'setup_session_required' })
     }
     if (!key) return reply.code(503).send({ code: 'app_key_required' })
+    const idempotencyKey = request.headers['idempotency-key']
+    if (!validIdempotencyKey(idempotencyKey)) {
+      return reply.code(400).send({ code: 'invalid_idempotency_key' })
+    }
     const license = Buffer.from(request.body.license, 'ascii')
     try {
-      const phase = appState.advanceGameSetup(token, 'stage', ownerId =>
-        sealCredential(key, 'nodeveyr:game-license:' + ownerId, license))
+      const fingerprint = createHmac('sha256', key).update('nodeveyr:license-request:v1\0').update(license).digest('hex')
+      const phase = appState.advanceGameSetup(token, 'stage', {
+        fingerprint,
+        seal: ownerId => sealCredential(key, 'nodeveyr:game-license:' + ownerId, license),
+      }, idempotencyKey)
       if (phase === 'unauthorized') return reply.code(403).send({ code: 'setup_session_required' })
       if (phase === 'step_up_required') return reply.code(403).send({ code: phase })
+      if (phase === 'operation_conflict') return reply.code(409).send({ code: phase })
       if (phase === 'wrong_phase') return reply.code(409).send({ code: 'setup_phase_changed' })
       return { phase, licenseConfigured: true }
     } finally {
@@ -276,13 +307,142 @@ async function start() {
     const token = request.headers['x-nodeveyr-setup-session']
     if (typeof token !== 'string') return reply.code(403).send({ code: 'setup_session_required' })
     const key = request.headers['idempotency-key']
-    if (key !== undefined && (typeof key !== 'string' || !/^[A-Za-z0-9._-]{8,128}$/.test(key))) {
+    if (!validIdempotencyKey(key)) {
       return reply.code(400).send({ code: 'invalid_idempotency_key' })
     }
     const outcome = appState.advanceGameSetup(token, 'defer', undefined, key)
     if (outcome === 'unauthorized') return reply.code(403).send({ code: 'setup_session_required' })
     if (outcome === 'operation_conflict') return reply.code(409).send({ code: outcome })
     return { phase: 'game_deferred', licenseConfigured: appState.hasStagedLicense() }
+  })
+  panel.post<{ Body: { after?: number } }>('/setup/audit', {
+    schema: {
+      body: {
+        type: 'object', additionalProperties: false,
+        properties: { after: { type: 'integer', minimum: 0, maximum: Number.MAX_SAFE_INTEGER } },
+      },
+    },
+  }, (request, reply) => {
+    const token = request.headers['x-nodeveyr-setup-session']
+    if (typeof token !== 'string') return reply.code(403).send({ code: 'setup_session_required' })
+    const page = appState.readSetupAudit(token, request.body.after ?? 0)
+    if (page === 'unauthorized') return reply.code(403).send({ code: 'setup_session_required' })
+    if (page === 'invalid_cursor') return reply.code(400).send({ code: page })
+    return page
+  })
+  panel.post('/setup/audit/verify', {
+    schema: { body: { type: 'object', additionalProperties: false } },
+  }, (request, reply) => {
+    const token = request.headers['x-nodeveyr-setup-session']
+    if (typeof token !== 'string') return reply.code(403).send({ code: 'setup_session_required' })
+    const anchor = appState.verifySetupAudit(token)
+    if (anchor === 'unauthorized') return reply.code(403).send({ code: 'setup_session_required' })
+    if (anchor === 'anchor_unavailable') return reply.code(503).send({ code: 'anchor_unavailable' })
+    return anchor
+  })
+  panel.post<{ Body: { after?: number, head?: GuardCheckpoint } }>('/setup/audit/export', {
+    schema: {
+      body: {
+        type: 'object', additionalProperties: false,
+        properties: {
+          after: { type: 'integer', minimum: 0, maximum: Number.MAX_SAFE_INTEGER },
+          head: {
+            type: 'object', additionalProperties: false,
+            required: ['instanceId', 'format', 'sequence', 'digest', 'authenticator'],
+            properties: {
+              instanceId: { type: 'string', minLength: 1, maxLength: 128 },
+              format: { const: guardHeadFormat },
+              sequence: { type: 'integer', minimum: 0, maximum: Number.MAX_SAFE_INTEGER },
+              digest: { type: 'string', pattern: '^[a-f0-9]{64}$' },
+              authenticator: { type: 'string', pattern: '^[a-f0-9]{64}$' },
+            },
+          },
+        },
+      },
+    },
+  }, (request, reply) => {
+    const token = request.headers['x-nodeveyr-setup-session']
+    if (typeof token !== 'string') return reply.code(403).send({ code: 'setup_session_required' })
+    const result = appState.exportSetupAudit(token, request.body.after ?? 0, request.body.head)
+    if (result === 'unauthorized') return reply.code(403).send({ code: 'setup_session_required' })
+    if (result === 'invalid_cursor') return reply.code(400).send({ code: result })
+    if (result === 'checkpoint_mismatch') return reply.code(409).send({ code: result })
+    if (result === 'anchor_unavailable') return reply.code(503).send({ code: result })
+    return result
+  })
+  panel.post<{ Body: PrivacyRequest }>('/setup/privacy', {
+    schema: { body: { oneOf: [
+      { type: 'object', additionalProperties: false, required: ['operation', 'domain'], properties: {
+        operation: { const: 'export' }, domain: { type: 'string', enum: privacyDomains },
+        after: { type: 'integer', minimum: 0, maximum: Number.MAX_SAFE_INTEGER },
+      } },
+      { type: 'object', additionalProperties: false, required: ['operation', 'domain'], properties: {
+        operation: { type: 'string', enum: ['delete', 'retention'] }, domain: { type: 'string', enum: privacyDomains },
+      } },
+      { type: 'object', additionalProperties: false, required: ['operation', 'enabled'], properties: {
+        operation: { const: 'hold' }, enabled: { type: 'boolean' },
+      } },
+    ] } },
+  }, (request, reply) => {
+    const token = request.headers['x-nodeveyr-setup-session']
+    if (typeof token !== 'string') return reply.code(403).send({ code: 'setup_session_required' })
+    const key = request.headers['idempotency-key']
+    if (!validIdempotencyKey(key)) return reply.code(400).send({ code: 'invalid_idempotency_key' })
+    const result = appState.applyPrivacyRequest(token, request.body, key)
+    if (typeof result === 'object') return result
+    if (result === 'operation_conflict' || result === 'legal_hold') return reply.code(409).send({ code: result })
+    if (result === 'invalid_cursor') return reply.code(400).send({ code: result })
+    return reply.code(403).send({ code: result === 'step_up_required' ? result : 'setup_session_required' })
+  })
+  panel.post<{ Body: { reason: StaffInviteReason } }>('/setup/staff/invite', {
+    schema: {
+      body: {
+        type: 'object', additionalProperties: false, required: ['reason'],
+        properties: { reason: { type: 'string', enum: staffInviteReasons } },
+      },
+    },
+  }, (request, reply) => {
+    const token = request.headers['x-nodeveyr-setup-session']
+    if (typeof token !== 'string') return reply.code(403).send({ code: 'setup_session_required' })
+    const key = request.headers['idempotency-key']
+    if (!validIdempotencyKey(key)) return reply.code(400).send({ code: 'invalid_idempotency_key' })
+    const invite = appState.issueStaffInvite(token, request.body.reason, key)
+    if (typeof invite === 'object') return reply.code(201).send(invite)
+    if (invite === 'step_up_required') return reply.code(403).send({ code: invite })
+    if (invite === 'reason_required') return reply.code(400).send({ code: invite })
+    if (invite === 'operation_conflict') return reply.code(409).send({ code: invite })
+    return reply.code(403).send({ code: 'setup_session_required' })
+  })
+  panel.post<{ Body: { invitation: string } }>('/setup/staff/accept', {
+    schema: {
+      body: {
+        type: 'object', additionalProperties: false, required: ['invitation'],
+        properties: { invitation: { type: 'string', pattern: '^[a-f0-9]{64}$' } },
+      },
+    },
+  }, (request, reply) => {
+    const staff = appState.acceptStaffInvite(request.body.invitation)
+    if (!staff) return reply.code(403).send({ code: 'invalid_staff_invitation' })
+    return reply.header('X-NodeVeyr-Setup-Session', staff.session).code(201).send({ expiresAt: staff.expiresAt })
+  })
+  panel.post('/setup/staff/snapshot', {
+    schema: { body: { type: 'object', additionalProperties: false } },
+  }, (request, reply) => {
+    const token = request.headers['x-nodeveyr-setup-session']
+    const snapshot = typeof token === 'string' && appState.readStaffSetupSnapshot(token)
+    return snapshot || reply.code(403).send({ code: 'staff_session_required' })
+  })
+  panel.post('/setup/staff/revoke', {
+    schema: { body: { type: 'object', additionalProperties: false } },
+  }, (request, reply) => {
+    const token = request.headers['x-nodeveyr-setup-session']
+    if (typeof token !== 'string') return reply.code(403).send({ code: 'setup_session_required' })
+    const key = request.headers['idempotency-key']
+    if (!validIdempotencyKey(key)) return reply.code(400).send({ code: 'invalid_idempotency_key' })
+    const outcome = appState.revokeStaffAccess(token, key)
+    if (outcome === 'revoked') return { revoked: true }
+    if (outcome === 'operation_conflict') return reply.code(409).send({ code: outcome })
+    return reply.code(403).send({ code: 'setup_session_required' })
   })
   panel.post('/setup/logout', {
     schema: { body: { type: 'object', additionalProperties: false } },
@@ -294,6 +454,10 @@ async function start() {
   panel.setErrorHandler((error, _request, reply) => {
     const { statusCode = 500 } = error as { statusCode?: number }
     return reply.code(statusCode).send({ code: statusCode >= 500 ? 'panel_error' : 'invalid_request' })
+  })
+  panel.addHook('preClose', done => {
+    closeStaffEvents()
+    done()
   })
   panel.addHook('onClose', (_instance, done) => {
     appState.close()

@@ -14,6 +14,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"strings"
 	"syscall"
 	"time"
 
@@ -23,6 +24,7 @@ import (
 const (
 	setupBodyLimit     = 2048
 	setupSessionCookie = "__Host-NodeVeyr-Setup"
+	staffSessionCookie = "__Host-NodeVeyr-StageStaff"
 )
 
 var setupToken = regexp.MustCompile(`^[a-f0-9]{64}$`)
@@ -32,6 +34,25 @@ var setupIdempotencyKey = regexp.MustCompile(`^[A-Za-z0-9._-]{8,128}$`)
 
 func registerSetupRoutes(mux *http.ServeMux, panel *core.Panel, authority string) {
 	openStreams := make(chan struct{}, 4)
+	mux.HandleFunc("GET /api/setup/staff/events", func(w http.ResponseWriter, r *http.Request) {
+		origin := r.Header.Values("Origin")
+		if r.TLS == nil || r.Host != authority || r.URL.RawQuery != "" ||
+			len(origin) != 1 || origin[0] != "https://"+authority {
+			reply(w, http.StatusForbidden, map[string]any{"code": "setup_origin"})
+			return
+		}
+		token := setupSessionFromCookie(r, staffSessionCookie)
+		if token == "" {
+			reply(w, http.StatusForbidden, map[string]any{"code": "staff_session_required"})
+			return
+		}
+		if !strings.EqualFold(r.Header.Get("Upgrade"), "websocket") ||
+			!containsHTTPToken(r.Header.Values("Connection"), "upgrade") || r.ContentLength != 0 {
+			reply(w, http.StatusBadRequest, map[string]any{"code": "websocket_upgrade_required"})
+			return
+		}
+		panel.StaffEvents(w, r, token)
+	})
 	mux.HandleFunc("GET /api/setup/events", func(w http.ResponseWriter, r *http.Request) {
 		origin := r.Header.Values("Origin")
 		if r.TLS == nil || r.Host != authority || r.URL.RawQuery != "" || len(origin) > 1 ||
@@ -81,14 +102,20 @@ func registerSetupRoutes(mux *http.ServeMux, panel *core.Panel, authority string
 			}
 			defer clear(body)
 			key := ""
-			if keys := r.Header.Values("Idempotency-Key"); path == "/setup/defer" && len(keys) > 0 {
+			journaled := path == "/setup/defer" || path == "/setup/license" || path == "/setup/owner-credentials" ||
+				path == "/setup/staff/invite" || path == "/setup/staff/revoke" || path == "/setup/privacy"
+			if keys := r.Header.Values("Idempotency-Key"); journaled && len(keys) > 0 {
 				if len(keys) != 1 || !setupIdempotencyKey.MatchString(keys[0]) {
 					reply(w, http.StatusBadRequest, map[string]any{"code": "invalid_idempotency_key"})
 					return
 				}
 				key = keys[0]
 			}
-			response, err := panel.SubmitSetup(r.Context(), path, setupSession(r), key, bytes.NewReader(body))
+			sessionCookie := setupSessionCookie
+			if path == "/setup/staff/snapshot" || path == "/setup/staff/accept" {
+				sessionCookie = staffSessionCookie
+			}
+			response, err := panel.SubmitSetup(r.Context(), path, setupSessionFromCookie(r, sessionCookie), key, bytes.NewReader(body))
 			if issuesSession && err == nil && response.StatusCode == http.StatusCreated {
 				session := response.Header.Get("X-NodeVeyr-Setup-Session")
 				if !setupToken.MatchString(session) {
@@ -97,7 +124,7 @@ func registerSetupRoutes(mux *http.ServeMux, panel *core.Panel, authority string
 					return
 				}
 				http.SetCookie(w, &http.Cookie{
-					Name: setupSessionCookie, Value: session, Path: "/",
+					Name: sessionCookie, Value: session, Path: "/",
 					Secure: true, HttpOnly: true, SameSite: http.SameSiteStrictMode,
 				})
 			}
@@ -107,6 +134,9 @@ func registerSetupRoutes(mux *http.ServeMux, panel *core.Panel, authority string
 					Name: setupSessionCookie, Path: "/", MaxAge: -1,
 					Secure: true, HttpOnly: true, SameSite: http.SameSiteStrictMode,
 				})
+			}
+			if path == "/setup/audit/export" || path == "/setup/privacy" {
+				w.Header().Set("Cache-Control", "no-store")
 			}
 			writeSetupResponse(w, response, err)
 		})
@@ -119,8 +149,27 @@ func registerSetupRoutes(mux *http.ServeMux, panel *core.Panel, authority string
 	registerSetupSubmission("/setup/recovery-codes", false)
 	registerSetupSubmission("/setup/owner-credentials", false)
 	registerSetupSubmission("/setup/license", false)
+	registerSetupSubmission("/setup/audit", false)
+	registerSetupSubmission("/setup/audit/verify", false)
+	registerSetupSubmission("/setup/audit/export", false)
+	registerSetupSubmission("/setup/privacy", false)
+	registerSetupSubmission("/setup/staff/invite", false)
+	registerSetupSubmission("/setup/staff/accept", true)
+	registerSetupSubmission("/setup/staff/snapshot", false)
+	registerSetupSubmission("/setup/staff/revoke", false)
 	registerSetupSubmission("/setup/defer", false)
 	registerSetupSubmission("/setup/logout", false)
+}
+
+func containsHTTPToken(values []string, token string) bool {
+	for _, value := range values {
+		for part := range strings.SplitSeq(value, ",") {
+			if strings.EqualFold(strings.TrimSpace(part), token) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func streamSetupEvents(w http.ResponseWriter, r *http.Request, panel *core.Panel, token string) {
@@ -190,7 +239,11 @@ func setupEventSnapshot(ctx context.Context, panel *core.Panel, token string) (s
 }
 
 func setupSession(r *http.Request) string {
-	cookies := r.CookiesNamed(setupSessionCookie)
+	return setupSessionFromCookie(r, setupSessionCookie)
+}
+
+func setupSessionFromCookie(r *http.Request, cookie string) string {
+	cookies := r.CookiesNamed(cookie)
 	if len(cookies) == 1 && setupToken.MatchString(cookies[0].Value) {
 		return cookies[0].Value
 	}

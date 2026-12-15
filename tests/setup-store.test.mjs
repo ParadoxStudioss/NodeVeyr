@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
 import { argon2Sync, createHash, createSecretKey, randomBytes } from 'node:crypto'
-import { mkdtempSync, rmSync } from 'node:fs'
+import { copyFileSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
@@ -116,7 +116,7 @@ test('a pre-session owner can resume after the schema upgrade', async t => {
   store.close()
   const legacy = new DatabaseSync(path)
   legacy.exec(`
-    DROP TABLE guard_audit;
+    DROP TABLE setup_privacy_policy; DROP TABLE setup_staff_access; DROP TABLE guard_audit_anchor; DROP TABLE guard_audit;
     DROP TABLE guard_operations;
     DROP TABLE owner_reenrollment;
     DROP TABLE owner_credential_events;
@@ -153,7 +153,7 @@ test('a migration 3 enrollment can resume and stage a license without retaining 
 
   const legacy = new DatabaseSync(path)
   legacy.exec(`
-    DROP TABLE guard_audit;
+    DROP TABLE setup_privacy_policy; DROP TABLE setup_staff_access; DROP TABLE guard_audit_anchor; DROP TABLE guard_audit;
     DROP TABLE guard_operations;
     DROP TABLE owner_reenrollment;
     DROP TABLE owner_credential_events;
@@ -178,9 +178,9 @@ test('a migration 3 enrollment can resume and stage a license without retaining 
     const key = createSecretKey(randomBytes(32))
     const context = 'nodeveyr:game-license:' + id
     const seal = () => sealCredential(key, context, license)
-    assert.equal(store.advanceGameSetup(oldSession, 'stage', seal), 'unauthorized')
-    assert.equal(store.advanceGameSetup(resumed.session, 'stage', seal), 'allocation_readiness')
-    assert.equal(store.advanceGameSetup(resumed.session, 'stage', seal), 'wrong_phase')
+    assert.equal(store.advanceGameSetup(oldSession, 'stage', { fingerprint: 'fixture', seal }), 'unauthorized')
+    assert.equal(store.advanceGameSetup(resumed.session, 'stage', { fingerprint: 'fixture', seal }), 'allocation_readiness')
+    assert.equal(store.advanceGameSetup(resumed.session, 'stage', { fingerprint: 'fixture', seal }), 'wrong_phase')
     const { envelope } = inspection.prepare('SELECT envelope FROM staged_game_license').get()
     assert.equal(Buffer.from(envelope).includes(license), false)
     assert.deepEqual(openCredential(key, context, envelope), license)
@@ -265,7 +265,7 @@ test('recovery code rotation and redemption are transactional on a migrated data
 
   const inspection = new DatabaseSync(path)
   try {
-    inspection.exec(`DROP TABLE guard_audit;
+    inspection.exec(`DROP TABLE setup_privacy_policy; DROP TABLE setup_staff_access; DROP TABLE guard_audit_anchor; DROP TABLE guard_audit;
       DROP TABLE guard_operations;
       DROP TABLE owner_reenrollment;
       DROP TABLE owner_credential_events;
@@ -339,15 +339,15 @@ test('license staging requires recent authenticator verification and rotates the
     const { codes } = store.issueRecoveryCodes(enrolled.session, () => 11)
     const recovered = store.resumeSetup(id, owner.passwordVerifier, codes[0])
     const seal = () => Buffer.from('synthetic sealed license')
-    assert.equal(store.advanceGameSetup(recovered.session, 'stage', seal), 'step_up_required')
+    assert.equal(store.advanceGameSetup(recovered.session, 'stage', { fingerprint: 'fixture', seal }), 'step_up_required')
     assert.equal(store.stepUpSetup(recovered.session, () => 11), 'invalid_code')
     const elevated = store.stepUpSetup(recovered.session, () => 12)
-    assert.equal(store.advanceGameSetup(recovered.session, 'stage', seal), 'unauthorized')
+    assert.equal(store.advanceGameSetup(recovered.session, 'stage', { fingerprint: 'fixture', seal }), 'unauthorized')
     now += 5 * 60 * 1000
-    assert.equal(store.advanceGameSetup(elevated.session, 'stage', seal), 'step_up_required')
+    assert.equal(store.advanceGameSetup(elevated.session, 'stage', { fingerprint: 'fixture', seal }), 'step_up_required')
     assert.equal(store.hasStagedLicense(), false)
     const fresh = store.stepUpSetup(elevated.session, () => 13)
-    assert.equal(store.advanceGameSetup(fresh.session, 'stage', seal), 'allocation_readiness')
+    assert.equal(store.advanceGameSetup(fresh.session, 'stage', { fingerprint: 'fixture', seal }), 'allocation_readiness')
   } finally {
     store.close()
   }
@@ -388,11 +388,11 @@ test('local recovery migrates the owner and revokes old credentials atomically',
     const { session } = store.confirmEnrollment(claimed, () => 10)
     const { codes } = store.issueRecoveryCodes(session, () => 11)
     const license = Buffer.from('synthetic sealed license')
-    assert.equal(store.advanceGameSetup(session, 'stage', () => license), 'allocation_readiness')
+    assert.equal(store.advanceGameSetup(session, 'stage', { fingerprint: 'fixture', seal: () => license }), 'allocation_readiness')
     const { id } = store.setupOwner()
     store.close()
     inspection.exec(`
-      DROP TABLE guard_audit;
+      DROP TABLE setup_privacy_policy; DROP TABLE setup_staff_access; DROP TABLE guard_audit_anchor; DROP TABLE guard_audit;
       DROP TABLE guard_operations;
       DROP TABLE owner_reenrollment;
       DROP TABLE owner_credential_events;
@@ -481,6 +481,328 @@ test('game deferral commits a single operation and chained receipts with the set
   }
 })
 
+test('license staging journals once, rolls back with its receipt, and binds retries to the request', t => {
+  const path = fixtureDatabase(t)
+  let store = new SetupStore(path)
+  const inspection = new DatabaseSync(path)
+  try {
+    const claimed = store.claimOwner(store.issueClaim().token, owner)
+    store.enrollmentSecret(claimed, () => Buffer.from('synthetic enrolled seed'))
+    const { session } = store.confirmEnrollment(claimed, () => 10)
+    const key = 'license-fixture-key'
+    const envelope = Buffer.from('synthetic sealed payload')
+    const license = { fingerprint: 'synthetic-fingerprint', seal: () => envelope }
+    inspection.exec(`CREATE TRIGGER fixture_abort BEFORE INSERT ON guard_audit
+      WHEN NEW.outcome = 'CONFIRMED' BEGIN SELECT RAISE(ABORT, 'fixture confirmation failure'); END`)
+    assert.throws(() => store.advanceGameSetup(session, 'stage', license, key), /fixture confirmation failure/)
+    assert.equal(store.phase(), 'secret_staging')
+    assert.equal(store.hasStagedLicense(), false)
+    assert.equal(inspection.prepare('SELECT count(*) AS total FROM guard_operations').get().total, 0)
+    assert.equal(inspection.prepare('SELECT count(*) AS total FROM guard_audit').get().total, 0)
+    inspection.exec('DROP TRIGGER fixture_abort')
+
+    assert.equal(store.advanceGameSetup(session, 'stage', license, key), 'allocation_readiness')
+    store.close()
+    store = new SetupStore(path)
+    const replay = { ...license, seal: () => assert.fail('License staging replay must not reseal') }
+    assert.equal(store.advanceGameSetup(session, 'stage', replay, key), 'allocation_readiness')
+    assert.equal(store.advanceGameSetup(session, 'stage', { ...replay, fingerprint: 'other' }, key), 'operation_conflict')
+    assert.equal(store.advanceGameSetup(session, 'defer', undefined, key), 'operation_conflict')
+    assert.equal(store.phase(), 'allocation_readiness')
+    assert.deepEqual(Buffer.from(inspection.prepare('SELECT envelope FROM staged_game_license').get().envelope), envelope)
+    const operations = inspection.prepare('SELECT action, request_digest FROM guard_operations').all()
+    assert.equal(operations.length, 1)
+    assert.equal(operations[0].action, 'setup.license.write')
+    assert.match(operations[0].request_digest, /^[0-9a-f]{64}$/)
+    assert.deepEqual(inspection.prepare('SELECT outcome FROM guard_audit ORDER BY sequence').all()
+      .map(row => row.outcome), ['ACCEPTED', 'CONFIRMED'])
+  } finally {
+    inspection.close()
+    store.close()
+  }
+})
+
+test('setup audit pages are ordered, redacted, and scoped to a verified owner session', t => {
+  const path = fixtureDatabase(t)
+  const store = new SetupStore(path, Date.now, 'node-a')
+  const otherScope = new SetupStore(path, Date.now, 'node-b')
+  try {
+    const pending = store.claimOwner(store.issueClaim().token, owner)
+    assert.equal(store.readSetupAudit(pending, 0), 'unauthorized')
+    store.enrollmentSecret(pending, () => Buffer.from('synthetic enrolled seed'))
+    const { session } = store.confirmEnrollment(pending, () => 10)
+    const license = { fingerprint: 'synthetic', seal: () => Buffer.from('sealed fixture') }
+    assert.equal(store.advanceGameSetup(session, 'stage', license, 'stage-key'), 'allocation_readiness')
+    assert.equal(otherScope.advanceGameSetup(session, 'defer', undefined, 'other-node-key'), 'game_deferred')
+    for (const key of ['defer-key-one', 'defer-key-two']) {
+      assert.equal(store.advanceGameSetup(session, 'defer', undefined, key), 'game_deferred')
+    }
+    const first = store.readSetupAudit(session, 0)
+    assert.equal(first.nextAfter, 7)
+    assert.deepEqual(first.events.map(event => event.sequence), [1, 2, 5, 6, 7])
+    assert.deepEqual(Object.keys(first.events[0]), [
+      'sequence', 'operationId', 'occurredAt', 'outcome', 'action', 'result', 'policyRevision',
+    ])
+    const second = store.readSetupAudit(session, first.nextAfter)
+    assert.equal(second.nextAfter, null)
+    assert.deepEqual(second.events.map(event => event.sequence), [8])
+    assert.deepEqual(otherScope.readSetupAudit(session, 0).events.map(event => event.sequence), [3, 4])
+    assert.equal(store.readSetupAudit(session, -1), 'invalid_cursor')
+    store.revokeSetupSession(session)
+    assert.equal(store.readSetupAudit(session, 0), 'unauthorized')
+  } finally {
+    otherScope.close()
+    store.close()
+  }
+})
+
+test('the protected audit head covers legacy receipts, tampering, tail loss and key loss', t => {
+  const path = fixtureDatabase(t)
+  const key = createSecretKey(Buffer.alloc(32, 7))
+  const otherKey = createSecretKey(Buffer.alloc(32, 9))
+  let store = new SetupStore(path)
+  const inspection = new DatabaseSync(path)
+  try {
+    const claimed = store.claimOwner(store.issueClaim().token, owner)
+    store.enrollmentSecret(claimed, () => Buffer.from('synthetic enrolled seed'))
+    const { session } = store.confirmEnrollment(claimed, () => 10)
+    const license = { fingerprint: 'synthetic', seal: () => Buffer.from('sealed fixture') }
+    assert.equal(store.advanceGameSetup(session, 'stage', license, 'stage-key'), 'allocation_readiness')
+    assert.equal(store.verifySetupAudit(session), 'anchor_unavailable')
+    store.close()
+    inspection.exec('DROP TABLE setup_privacy_policy; DROP TABLE setup_staff_access; DROP TABLE guard_audit_anchor; DELETE FROM app_migrations WHERE version >= 10')
+    store = new SetupStore(path, Date.now, 'local', key)
+    assert.equal(store.verifySetupAudit(claimed), 'unauthorized')
+    const legacy = store.verifySetupAudit(session)
+    assert.equal(legacy.sequence, 2)
+    assert.match(legacy.authenticator, /^[0-9a-f]{64}$/)
+
+    assert.equal(store.advanceGameSetup(session, 'defer', undefined, 'defer-key'), 'game_deferred')
+    const current = store.verifySetupAudit(session)
+    assert.equal(current.sequence, 4)
+    assert.notEqual(current.authenticator, legacy.authenticator)
+    store.close()
+    assert.throws(() => new SetupStore(path, Date.now, 'local', otherKey), /Invalid audit anchor/)
+    store = new SetupStore(path)
+    assert.throws(() => store.advanceGameSetup(session, 'defer', undefined, 'new-key'), /Invalid audit anchor/)
+    assert.equal(store.verifySetupAudit(session), 'anchor_unavailable')
+    store.close()
+    store = new SetupStore(path, Date.now, 'local', key)
+
+    inspection.exec('BEGIN; UPDATE guard_audit SET occurred_at = occurred_at + 1 WHERE sequence = 1;')
+    inspection.exec('COMMIT')
+    assert.throws(() => store.verifySetupAudit(session), /Invalid audit receipt/)
+    inspection.exec('UPDATE guard_audit SET occurred_at = occurred_at - 1 WHERE sequence = 1')
+    assert.deepEqual(store.verifySetupAudit(session), current)
+    inspection.exec('DELETE FROM guard_audit WHERE sequence >= 3')
+    assert.throws(() => store.verifySetupAudit(session), /Invalid audit anchor/)
+    assert.throws(() => store.advanceGameSetup(session, 'defer', undefined, 'new-key'), /Invalid audit anchor/)
+  } finally {
+    inspection.close()
+    store.close()
+  }
+})
+
+test('audit export pins redacted pages and detects a restored database using a retained checkpoint', t => {
+  const path = fixtureDatabase(t)
+  const earlierPath = path + '.earlier'
+  const key = createSecretKey(Buffer.alloc(32, 7))
+  const store = new SetupStore(path, Date.now, 'node-a', key)
+  t.after(() => store.close())
+  const claimed = store.claimOwner(store.issueClaim().token, owner)
+  store.enrollmentSecret(claimed, () => Buffer.from('synthetic enrolled seed'))
+  const { session } = store.confirmEnrollment(claimed, () => 10)
+  assert.equal(store.exportSetupAudit(claimed, 0), 'unauthorized')
+  assert.equal(store.exportSetupAudit(session, 5), 'invalid_cursor')
+  const license = { fingerprint: 'synthetic', seal: () => Buffer.from('sealed fixture') }
+  assert.equal(store.advanceGameSetup(session, 'stage', license, 'stage-key'), 'allocation_readiness')
+  const inspection = new DatabaseSync(path)
+  try {
+    inspection.prepare('VACUUM INTO ?').run(earlierPath)
+  } finally {
+    inspection.close()
+  }
+  for (const id of ['defer-key-one', 'defer-key-two']) {
+    assert.equal(store.advanceGameSetup(session, 'defer', undefined, id), 'game_deferred')
+  }
+  const first = store.exportSetupAudit(session, 0)
+  assert.equal(first.format, 'nodeveyr:guard-export:v1')
+  assert.equal(first.head.sequence, 6)
+  assert.equal(first.nextAfter, 5)
+  assert.deepEqual(first.events, store.readSetupAudit(session, 0).events)
+  assert.equal(store.advanceGameSetup(session, 'defer', undefined, 'defer-key-three'), 'game_deferred')
+  const last = store.exportSetupAudit(session, first.nextAfter, first.head)
+  assert.deepEqual(last.events.map(event => event.sequence), [6])
+  assert.equal(last.nextAfter, null)
+  assert.deepEqual(last.head, first.head)
+  assert.deepEqual(store.exportSetupAudit(session, 0, first.head), first)
+  assert.equal(store.exportSetupAudit(session, 0, { ...first.head, instanceId: 'node-b' }), 'checkpoint_mismatch')
+  assert.equal(store.exportSetupAudit(session, 0, { ...first.head, authenticator: '0'.repeat(64) }), 'checkpoint_mismatch')
+  const earlier = new SetupStore(earlierPath, Date.now, 'node-a', key)
+  try {
+    assert.equal(earlier.exportSetupAudit(session, 0).head.sequence, 2)
+    assert.equal(earlier.exportSetupAudit(session, 0, first.head), 'checkpoint_mismatch')
+  } finally {
+    earlier.close()
+  }
+  store.revokeSetupSession(session)
+  assert.equal(store.exportSetupAudit(session, 0, first.head), 'unauthorized')
+})
+
+test('staff invitation grants only the local installation snapshot and can be revoked', t => {
+  const path = fixtureDatabase(t)
+  let now = 100_000
+  const store = new SetupStore(path, () => now, 'node-a', createSecretKey(Buffer.alloc(32, 7)))
+  try {
+    const claimed = store.claimOwner(store.issueClaim().token, owner)
+    store.enrollmentSecret(claimed, () => Buffer.from('synthetic enrolled seed'))
+    let { session } = store.confirmEnrollment(claimed, () => 10)
+    assert.equal(store.issueStaffInvite(claimed, 'setup_support'), 'unauthorized')
+    now += 5 * 60 * 1000
+    assert.equal(store.issueStaffInvite(session, 'setup_support'), 'step_up_required')
+    session = store.stepUpSetup(session, () => 11).session
+    assert.equal(store.issueStaffInvite(session), 'reason_required')
+    const expired = store.issueStaffInvite(session, 'setup_support', 'invite-one')
+    assert.equal(store.issueStaffInvite(session, 'configuration_review', 'invite-one'), 'operation_conflict')
+    now = expired.expiresAt
+    assert.equal(store.acceptStaffInvite(expired.invitation), null)
+    session = store.stepUpSetup(session, () => 12).session
+    const { invitation } = store.issueStaffInvite(session, 'configuration_review', 'invite-two')
+    assert.equal(store.readStaffSetupSnapshot(invitation), null)
+    const staff = store.acceptStaffInvite(invitation)
+    assert.equal(store.acceptStaffInvite(invitation), null)
+    assert.deepEqual(store.readStaffSetupSnapshot(staff.session), { phase: 'secret_staging', licenseConfigured: false })
+    for (const target of [
+      { tenant: 'elsewhere', node: 'node-a', resource: 'installation', id: 'node-a' },
+      { tenant: 'node-a', node: 'elsewhere', resource: 'installation', id: 'elsewhere' },
+      { tenant: 'node-a', node: 'node-a', resource: 'game-license', id: 'fxserver' },
+    ]) {
+      assert.equal(store.readStaffSetupSnapshot(staff.session, target), null)
+    }
+    assert.equal(store.advanceGameSetup(staff.session, 'defer'), 'unauthorized')
+    assert.equal(store.exportSetupAudit(staff.session, 0), 'unauthorized')
+    assert.equal(store.revokeStaffAccess(staff.session), 'unauthorized')
+    assert.equal(store.phase(), 'secret_staging')
+    assert.equal(store.revokeStaffAccess(session, 'revoke-one'), 'revoked')
+    assert.equal(store.readStaffSetupSnapshot(staff.session), null)
+    const next = store.acceptStaffInvite(store.issueStaffInvite(session, 'setup_support', 'invite-three').invitation)
+    assert.equal(store.revokeStaffAccess(session, 'revoke-one'), 'revoked')
+    assert.ok(store.readStaffSetupSnapshot(next.session))
+    store.revokeSetupSession(session)
+    assert.equal(store.readStaffSetupSnapshot(next.session), null)
+  } finally {
+    store.close()
+  }
+})
+
+test('a later migration conflict rolls back the full upgrade and keeps the existing owner', t => {
+  const path = fixtureDatabase(t)
+  let store = new SetupStore(path)
+  store.claimOwner(store.issueClaim().token, owner)
+  store.close()
+  const inspection = new DatabaseSync(path)
+  try {
+    inspection.exec(`
+      DROP TABLE setup_privacy_policy; DROP TABLE setup_staff_access; DROP TABLE guard_audit_anchor;
+      DELETE FROM app_migrations WHERE version >= 10;
+      CREATE TABLE setup_staff_access (conflict TEXT);
+    `)
+    assert.throws(() => new SetupStore(path), /already exists/)
+    assert.equal(inspection.prepare('SELECT max(version) AS version FROM app_migrations').get().version, 9)
+    assert.equal(inspection.prepare("SELECT name FROM sqlite_schema WHERE name = 'guard_audit_anchor'").get(), undefined)
+    assert.equal(inspection.prepare('SELECT username FROM installation_owner').get().username, owner.username)
+    inspection.exec('DROP TABLE setup_staff_access')
+    store = new SetupStore(path)
+    try {
+      assert.equal(store.phase(), 'mfa_enrollment')
+      assert.equal(inspection.prepare('SELECT max(version) AS version FROM app_migrations').get().version, 12)
+    } finally {
+      store.close()
+    }
+  } finally {
+    inspection.close()
+  }
+})
+
+test('privacy export, hold and deletion leave the audit chain and installation authority intact', t => {
+  const path = fixtureDatabase(t)
+  let now = 4_000_000_000
+  const key = createSecretKey(Buffer.alloc(32, 7))
+  const store = new SetupStore(path, () => now, 'node-a', key, 'wal')
+  const inspection = new DatabaseSync(path)
+  try {
+    assert.equal(inspection.prepare('PRAGMA journal_mode').get().journal_mode, 'wal')
+    const claimed = store.claimOwner(store.issueClaim().token, owner)
+    store.enrollmentSecret(claimed, () => Buffer.from('synthetic enrolled seed'))
+    let { session } = store.confirmEnrollment(claimed, () => 10)
+    const exported = { operation: 'export', domain: 'setup' }
+    const deletion = { operation: 'delete', domain: 'setup' }
+    const retention = { operation: 'retention', domain: 'setup' }
+    assert.equal(store.applyPrivacyRequest(claimed, exported), 'unauthorized')
+    now += 5 * 60 * 1000
+    assert.equal(store.applyPrivacyRequest(session, exported), 'step_up_required')
+    session = store.stepUpSetup(session, () => 11).session
+    const staff = store.acceptStaffInvite(store.issueStaffInvite(session, 'setup_support').invitation)
+    assert.equal(store.applyPrivacyRequest(staff.session, exported), 'unauthorized')
+    inspection.prepare('UPDATE setup_events SET occurred_at = 0 WHERE kind = ?').run('claim_issued')
+
+    const page = store.applyPrivacyRequest(session, exported, 'privacy-export-before')
+    assert.equal(page.profile.username, owner.username)
+    assert.deepEqual(Object.keys(page.profile), ['username', 'created_at', 'timezone'])
+    assert.deepEqual(page.activities.map(event => event.kind), ['claim_issued', 'owner_claimed'])
+    assert.ok(!JSON.stringify(page).includes(owner.passwordVerifier))
+    const signed = store.verifySetupAudit(session)
+    assert.equal(store.applyPrivacyRequest(session, exported, 'privacy-export-before').status, 'recorded')
+    assert.deepEqual(store.verifySetupAudit(session), signed)
+
+    assert.equal(store.applyPrivacyRequest(session, { operation: 'hold', enabled: true }, 'privacy-hold').status, 'recorded')
+    assert.equal(store.applyPrivacyRequest(session, deletion), 'legal_hold')
+    assert.equal(store.applyPrivacyRequest(session, retention), 'legal_hold')
+    assert.equal(store.applyPrivacyRequest(session, exported).legalHold, true)
+    assert.equal(store.applyPrivacyRequest(session, { operation: 'hold', enabled: false }, 'privacy-hold'), 'operation_conflict')
+    assert.equal(store.applyPrivacyRequest(session, { operation: 'hold', enabled: false }, 'privacy-unhold').status, 'recorded')
+    assert.equal(store.applyPrivacyRequest(session, retention, 'privacy-retain').status, 'recorded')
+    assert.deepEqual(store.applyPrivacyRequest(session, exported).activities.map(event => event.kind), ['owner_claimed'])
+    assert.equal(store.applyPrivacyRequest(session, deletion, 'privacy-delete').status, 'recorded')
+    assert.deepEqual(store.applyPrivacyRequest(session, exported).activities, [])
+    assert.equal(store.setupOwner().username, owner.username)
+    assert.equal(store.phase(), 'secret_staging')
+    assert.ok(store.verifySetupAudit(session).sequence > signed.sequence)
+  } finally {
+    inspection.close()
+    store.close()
+  }
+})
+
+test('a corrupt copy fails closed and the matched backup restores the audit head', t => {
+  const path = fixtureDatabase(t)
+  const backupPath = path + '.backup'
+  const credentialKey = createSecretKey(Buffer.alloc(32, 7))
+  const store = new SetupStore(path, Date.now, 'node-a', credentialKey)
+  let session
+  let expected
+  try {
+    const claimed = store.claimOwner(store.issueClaim().token, owner)
+    store.enrollmentSecret(claimed, () => Buffer.from('synthetic enrolled seed'))
+    session = store.confirmEnrollment(claimed, () => 10).session
+    store.advanceGameSetup(session, 'defer', undefined, 'restore-fixture')
+    expected = store.verifySetupAudit(session)
+  } finally {
+    store.close()
+  }
+  copyFileSync(path, backupPath)
+  writeFileSync(path, 'synthetic corrupt database file')
+  assert.throws(() => new SetupStore(path, Date.now, 'node-a', credentialKey), /not a database/)
+  copyFileSync(backupPath, path)
+  const restored = new SetupStore(path, Date.now, 'node-a', credentialKey)
+  try {
+    assert.equal(restored.phase(), 'game_deferred')
+    assert.deepEqual(restored.verifySetupAudit(session), expected)
+  } finally {
+    restored.close()
+  }
+})
+
 test('owner credential change requires the active session and a fresh authenticator', async t => {
   const path = fixtureDatabase(t)
   let now = 100_000
@@ -502,8 +824,20 @@ test('owner credential change requires the active session and a fresh authentica
     assert.equal(await auth.changeCredentials(recovered.session, replacement, () => 11), 'invalid_code')
     assert.equal(store.hasSetupSession(recovered.session, true), true)
     now += 1000
-    assert.equal(await auth.changeCredentials(recovered.session, replacement, () => 12), 'changed')
-    assert.equal(await auth.changeCredentials(recovered.session, replacement, () => 13), 'unauthorized')
+    const request = { key: 'credential-fixture-key', fingerprint: 'synthetic-request' }
+    inspection.exec(`CREATE TRIGGER fixture_abort BEFORE INSERT ON guard_audit
+      WHEN NEW.outcome = 'CONFIRMED' BEGIN SELECT RAISE(ABORT, 'fixture confirmation failure'); END`)
+    await assert.rejects(auth.changeCredentials(recovered.session, replacement, () => 12, request), /fixture confirmation failure/)
+    assert.equal(store.hasSetupSession(recovered.session, true), true)
+    assert.equal(store.setupOwner().username, original.username)
+    assert.equal(inspection.prepare('SELECT count(*) AS total FROM guard_operations').get().total, 0)
+    inspection.exec('DROP TRIGGER fixture_abort')
+    now += 1000
+    assert.equal(await auth.changeCredentials(recovered.session, replacement, () => 12, request), 'changed')
+    assert.equal(await auth.changeCredentials(recovered.session, replacement, () => 13, request), 'unauthorized')
+    assert.equal(inspection.prepare('SELECT action FROM guard_operations').get().action, 'owner.credentials.write')
+    assert.deepEqual(inspection.prepare('SELECT outcome FROM guard_audit ORDER BY sequence').all()
+      .map(row => row.outcome), ['ACCEPTED', 'CONFIRMED'])
     assert.equal(store.setupOwner().id, id)
     assert.equal(store.setupOwner().username, replacement.username)
     assert.equal(inspection.prepare('SELECT kind FROM owner_credential_events').get().kind, 'credentials_changed')
@@ -512,6 +846,12 @@ test('owner credential change requires the active session and a fresh authentica
     const resumed = await auth.resume(replacement)
     assert.equal(resumed.phase, 'mfa_enrollment')
     assert.equal(store.hasSetupSession(resumed.session, true), false)
+    store.enrollmentSecret(resumed.session, () => Buffer.from('synthetic new authenticator'))
+    const reenrolled = store.confirmEnrollment(resumed.session, () => 14)
+    now += 1000
+    assert.equal(await auth.changeCredentials(reenrolled.session, original, () => 15, request), 'operation_conflict')
+    assert.equal(store.hasSetupSession(reenrolled.session, true), true)
+    assert.equal(store.setupOwner().username, replacement.username)
   } finally {
     inspection.close()
     store.close()

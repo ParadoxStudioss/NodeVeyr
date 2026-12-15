@@ -1,15 +1,36 @@
-import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto'
+import { createHash, randomBytes, randomUUID, timingSafeEqual, type KeyObject } from 'node:crypto'
 import { DatabaseSync } from 'node:sqlite'
-import { decideGuard, type GuardAction, type GuardChallenge } from './guard.ts'
+import {
+  auditReceiptDigest, checkGuardAnchor, emptyGuardHead, guardHeadFormat, matchesGuardCheckpoint,
+  readGuardHead, sealGuardAnchor, verifyGuardReceipts, type GuardCheckpoint,
+} from './guard-audit.ts'
+import { decideGuard, type GuardAction, type GuardChallenge, type GuardTarget, type StaffInviteReason } from './guard.ts'
 
 const claimLifetimeMs = 15 * 60 * 1000
 const sessionLifetimeMs = 15 * 60 * 1000
 const stepUpLifetimeMs = 5 * 60 * 1000
+const staffInviteLifetimeMs = 5 * 60 * 1000
 const tokenSyntax = /^[0-9a-f]{64}$/
 const recoveryCodeCount = 8
 export const recoveryCodePattern = '^[0-9a-f]{32}$'
 const recoveryCodeSyntax = new RegExp(recoveryCodePattern)
+export const privacyDomains = ['setup', 'credentials'] as const
+type PrivacyDomain = typeof privacyDomains[number]
+export type PrivacyRequest = { operation: 'export', domain: PrivacyDomain, after?: number } |
+  { operation: 'delete' | 'retention', domain: PrivacyDomain } | { operation: 'hold', enabled: boolean }
+const privacyRetentionMs = 30 * 24 * 60 * 60 * 1000
+const privacyPageSize = 100
 type VerifyTOTP = (ownerId: string, envelope: Uint8Array, now: number) => number | null
+
+interface GuardRequest {
+  key: string
+  fingerprint: string
+}
+
+interface StagedLicense {
+  fingerprint: string
+  seal: (ownerId: string) => Buffer
+}
 
 const setupPhases = [
   'owner_claim', 'mfa_enrollment', 'secret_staging', 'allocation_readiness', 'game_deferred',
@@ -143,18 +164,57 @@ const migrations = [{
       digest TEXT NOT NULL
     ) STRICT;
   `,
+}, {
+  version: 10,
+  sql: `
+    CREATE TABLE guard_audit_anchor (
+      singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+      sequence INTEGER NOT NULL CHECK (sequence >= 0),
+      digest TEXT NOT NULL CHECK (length(digest) = 64),
+      mac BLOB CHECK (mac IS NULL OR length(mac) = 32)
+    ) STRICT;
+    INSERT INTO guard_audit_anchor (singleton, sequence, digest) VALUES (1, 0, '${emptyGuardHead.digest}');
+  `,
+}, {
+  version: 11,
+  sql: `
+    CREATE TABLE setup_staff_access (
+      singleton INTEGER PRIMARY KEY CHECK (singleton = 1)
+        REFERENCES setup_session (singleton) ON DELETE CASCADE,
+      actor_id TEXT NOT NULL,
+      instance_id TEXT NOT NULL,
+      kind TEXT NOT NULL CHECK (kind IN ('invite', 'session')),
+      digest BLOB NOT NULL CHECK (length(digest) = 32),
+      expires_at INTEGER NOT NULL
+    ) STRICT;
+  `,
+}, {
+  version: 12,
+  sql: `
+    CREATE TABLE setup_privacy_policy (
+      singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+      legal_hold INTEGER NOT NULL CHECK (legal_hold IN (0, 1))
+    ) STRICT;
+    INSERT INTO setup_privacy_policy VALUES (1, 0);
+  `,
 }]
 
 export class SetupStore {
   private readonly db: DatabaseSync
   private readonly now: () => number
   private readonly instanceId: string
+  private readonly auditKey: KeyObject | null
 
-  constructor(databasePath: string, now: () => number = Date.now, instanceId = 'local') {
+  constructor(databasePath: string, now: () => number = Date.now, instanceId = 'local', auditKey: KeyObject | null = null,
+    journal: 'wal' | 'delete' = 'delete') {
     this.now = now
     this.instanceId = instanceId
+    this.auditKey = auditKey
     this.db = new DatabaseSync(databasePath, { timeout: 500 })
     try {
+      const { journal_mode: activeJournal } = this.db.prepare(journal === 'wal' ? 'PRAGMA journal_mode = WAL' : 'PRAGMA journal_mode = DELETE').get() ?? {}
+      if (databasePath !== ':memory:' && activeJournal !== journal) throw new Error('Unsupported app database journal mode')
+      this.db.exec('PRAGMA synchronous = FULL; PRAGMA secure_delete = ON')
       this.transaction(() => {
         this.db.exec(`CREATE TABLE IF NOT EXISTS app_migrations (
           version INTEGER PRIMARY KEY, digest TEXT NOT NULL, applied_at INTEGER NOT NULL
@@ -173,6 +233,11 @@ export class SetupStore {
           this.db.exec(migration.sql)
           this.db.prepare('INSERT INTO app_migrations VALUES (?, ?, ?)')
             .run(migration.version, digest, this.now())
+        }
+        if (this.auditKey && !checkGuardAnchor(this.db, this.instanceId, this.auditKey)) {
+          const head = readGuardHead(this.db)
+          verifyGuardReceipts(this.db, this.instanceId, head)
+          sealGuardAnchor(this.db, this.instanceId, this.auditKey, head)
         }
       })
     } catch (error) {
@@ -299,17 +364,30 @@ export class SetupStore {
     })
   }
 
-  changeOwnerCredentials(token: string, priorVerifier: string, username: string, passwordVerifier: string, verify: VerifyTOTP) {
+  changeOwnerCredentials(
+    token: string,
+    priorVerifier: string,
+    username: string,
+    passwordVerifier: string,
+    verify: VerifyTOTP,
+    request?: GuardRequest,
+  ) {
     return this.transaction(() => {
       const owner = this.setupOwner()
       if (!owner || owner.verifier !== priorVerifier || owner.id !== this.setupSessionOwner(token, true) ||
           this.decideOwner(owner.id, 'owner.credentials.write').code === 'denied') {
         return 'unauthorized'
       }
-      if (!this.consumeTOTP(owner.id, this.now(), verify)) return 'invalid_code'
-      if (this.decideOwner(owner.id, 'owner.credentials.write', 'fresh').code !== 'allowed') return 'unauthorized'
-      this.resetOwnerCredentials(owner, username, passwordVerifier, 'credentials_changed')
-      return 'changed'
+      if (this.freshTOTPStep(owner.id, this.now(), verify) === null) return 'invalid_code'
+      const decision = this.decideOwner(owner.id, 'owner.credentials.write', 'fresh')
+      if (decision.code !== 'allowed') return 'unauthorized'
+      // The credential reset deletes this authenticator and the session atomically.
+      return this.journalGuardOperation({
+        ownerId: owner.id, action: 'owner.credentials.write', revision: decision.policyRevision,
+        key: request?.key ?? randomUUID(), result: 'changed',
+        request: request ? [request.fingerprint] : [], ready: true, rejectReplay: true,
+        apply: () => this.resetOwnerCredentials(owner, username, passwordVerifier, 'credentials_changed'),
+      })
     })
   }
 
@@ -333,12 +411,17 @@ export class SetupStore {
   }
 
   private consumeTOTP(ownerId: string, now: number, verify: VerifyTOTP): boolean {
-    const stored = this.db.prepare('SELECT envelope, last_used_step FROM owner_totp WHERE owner_id = ?').get(ownerId)
-    if (!(stored?.envelope instanceof Uint8Array) || typeof stored.last_used_step !== 'number') return false
-    const step = verify(ownerId, stored.envelope, now)
-    if (step === null || step <= stored.last_used_step) return false
+    const step = this.freshTOTPStep(ownerId, now, verify)
+    if (step === null) return false
     this.db.prepare('UPDATE owner_totp SET last_used_step = ? WHERE owner_id = ?').run(step, ownerId)
     return true
+  }
+
+  private freshTOTPStep(ownerId: string, now: number, verify: VerifyTOTP): number | null {
+    const stored = this.db.prepare('SELECT envelope, last_used_step FROM owner_totp WHERE owner_id = ?').get(ownerId)
+    if (!(stored?.envelope instanceof Uint8Array) || typeof stored.last_used_step !== 'number') return null
+    const step = verify(ownerId, stored.envelope, now)
+    return step !== null && step > stored.last_used_step ? step : null
   }
 
   hasSetupSession(token: string, verified = false): boolean {
@@ -348,6 +431,189 @@ export class SetupStore {
   canReadSetupSnapshot(token: string, verified: boolean): boolean {
     const ownerId = this.setupSessionOwner(token, verified)
     return ownerId !== null && this.decideOwner(ownerId, 'setup.snapshot.read').code === 'allowed'
+  }
+
+  issueStaffInvite(token: string, reason: StaffInviteReason, idempotencyKey?: string) {
+    return this.transaction(() => {
+      const ownerId = this.setupSessionOwner(token, true)
+      if (!ownerId) return 'unauthorized'
+      const now = this.now()
+      const session = this.db.prepare('SELECT expires_at, step_up_at FROM setup_session WHERE singleton = 1').get()
+      if (typeof session?.expires_at !== 'number') return 'unauthorized'
+      const decision = this.decideOwner(ownerId, 'setup.staff.invite', this.recentStepUp(session.step_up_at, now), reason)
+      if (decision.code !== 'allowed') return decision.code
+      const invitation = randomBytes(32).toString('hex')
+      const expiresAt = Math.min(now + staffInviteLifetimeMs, session.expires_at)
+      const issued = `issued:${reason}`
+      const result = this.journalGuardOperation({
+        ownerId, action: 'setup.staff.invite', revision: decision.policyRevision,
+        key: idempotencyKey ?? randomUUID(), result: issued, request: [reason],
+        ready: true, rejectReplay: true,
+        apply: () => this.db.prepare(`
+          INSERT INTO setup_staff_access VALUES (1, ?, ?, 'invite', ?, ?)
+          ON CONFLICT(singleton) DO UPDATE SET actor_id = excluded.actor_id, instance_id = excluded.instance_id,
+            kind = excluded.kind, digest = excluded.digest, expires_at = excluded.expires_at
+        `).run(randomUUID(), this.instanceId, tokenDigest(invitation), expiresAt),
+      })
+      return result === issued ? { invitation, expiresAt } : result
+    })
+  }
+
+  acceptStaffInvite(invitation: string) {
+    return this.transaction(() => {
+      const now = this.now()
+      const issued = this.db.prepare(`
+        SELECT staff.digest, staff.expires_at, owner.expires_at AS owner_expires
+        FROM setup_staff_access AS staff JOIN setup_session AS owner USING (singleton)
+        WHERE staff.instance_id = ? AND staff.kind = 'invite' AND owner.mfa_verified = 1 AND owner.expires_at > ?
+      `).get(this.instanceId, now)
+      if (typeof issued?.owner_expires !== 'number' || !matchesToken(issued, invitation, now)) return null
+      const session = randomBytes(32).toString('hex')
+      this.db.prepare("UPDATE setup_staff_access SET kind = 'session', digest = ?, expires_at = ? WHERE singleton = 1")
+        .run(tokenDigest(session), issued.owner_expires)
+      return { session, expiresAt: issued.owner_expires }
+    })
+  }
+
+  revokeStaffAccess(token: string, idempotencyKey?: string) {
+    return this.transaction(() => {
+      const ownerId = this.setupSessionOwner(token, true)
+      if (!ownerId) return 'unauthorized'
+      const decision = this.decideOwner(ownerId, 'setup.staff.revoke')
+      if (decision.code !== 'allowed') return 'unauthorized'
+      return this.journalGuardOperation({
+        ownerId, action: 'setup.staff.revoke', revision: decision.policyRevision,
+        key: idempotencyKey ?? randomUUID(), result: 'revoked', request: [], ready: true,
+        apply: () => this.db.exec('DELETE FROM setup_staff_access WHERE singleton = 1'),
+      })
+    })
+  }
+
+  readStaffSetupSnapshot(token: string, target: GuardTarget = this.localInstallation()) {
+    return this.transaction(() => {
+      const now = this.now()
+      const staff = this.db.prepare(`
+        SELECT staff.actor_id, staff.digest, staff.expires_at
+        FROM setup_staff_access AS staff JOIN setup_session AS owner USING (singleton)
+        WHERE staff.instance_id = ? AND staff.kind = 'session' AND owner.mfa_verified = 1 AND owner.expires_at > ?
+      `).get(this.instanceId, now)
+      if (typeof staff?.actor_id !== 'string' || !matchesToken(staff, token, now)) return null
+      const grant = this.localInstallation()
+      const decision = decideGuard({
+        id: staff.actor_id, tenant: grant.tenant, node: grant.node, role: 'staff',
+        grants: [{ action: 'setup.snapshot.read', target: grant }],
+      }, 'setup.snapshot.read', target)
+      return decision.code === 'allowed' ? { phase: this.phase(), licenseConfigured: this.hasStagedLicense() } : null
+    })
+  }
+
+  readSetupAudit(token: string, after: number) {
+    if (!Number.isSafeInteger(after) || after < 0) return 'invalid_cursor'
+    return this.transaction(() => {
+      const ownerId = this.setupSessionOwner(token, true)
+      if (!ownerId || this.decideOwner(ownerId, 'setup.audit.read').code !== 'allowed') return 'unauthorized'
+      return this.readAuditPage(ownerId, after, Number.MAX_SAFE_INTEGER)
+    })
+  }
+
+  applyPrivacyRequest(token: string, request: PrivacyRequest, idempotencyKey?: string) {
+    return this.transaction(() => {
+      const ownerId = this.setupSessionOwner(token, true)
+      if (!ownerId) return 'unauthorized'
+      const now = this.now()
+      const session = this.db.prepare('SELECT step_up_at FROM setup_session WHERE singleton = 1').get()
+      const action = `privacy.${request.operation}` as const
+      const decision = this.decideOwner(ownerId, action, this.recentStepUp(session?.step_up_at, now))
+      if (decision.code !== 'allowed') return decision.code
+      const legalHold = this.db.prepare('SELECT legal_hold FROM setup_privacy_policy WHERE singleton = 1').get()?.legal_hold === 1
+      if (request.operation !== 'hold' && request.operation !== 'export' && legalHold) return 'legal_hold'
+      const after = request.operation === 'export' ? request.after ?? 0 : 0
+      if (!Number.isSafeInteger(after) || after < 0) return 'invalid_cursor'
+      const result = this.journalGuardOperation({
+        ownerId, action, revision: decision.policyRevision, key: idempotencyKey ?? randomUUID(),
+        result: 'recorded', request: request.operation === 'hold' ? [String(request.enabled)] : [request.domain, String(after)],
+        ready: true,
+        apply: () => {
+          if (request.operation === 'hold') {
+            this.db.prepare('UPDATE setup_privacy_policy SET legal_hold = ? WHERE singleton = 1').run(Number(request.enabled))
+          } else if (request.operation !== 'export') {
+            const cutoff = request.operation === 'retention' ? now - privacyRetentionMs : now
+            const sql = request.domain === 'setup'
+              ? 'DELETE FROM setup_events WHERE occurred_at <= ? AND (owner_id IS NULL OR owner_id = ?)'
+              : 'DELETE FROM owner_credential_events WHERE occurred_at <= ? AND owner_id = ?'
+            this.db.prepare(sql).run(cutoff, ownerId)
+          }
+        },
+      })
+      if (result !== 'recorded') return result
+      if (request.operation !== 'export') return { status: result }
+
+      const sql = request.domain === 'setup'
+        ? 'SELECT sequence, kind, occurred_at FROM setup_events WHERE sequence > ? AND (owner_id IS NULL OR owner_id = ?) ORDER BY sequence LIMIT ?'
+        : 'SELECT sequence, kind, occurred_at FROM owner_credential_events WHERE sequence > ? AND owner_id = ? ORDER BY sequence LIMIT ?'
+      const activity = this.db.prepare(sql).all(after, ownerId, privacyPageSize + 1)
+      const more = activity.length > privacyPageSize
+      if (more) activity.pop()
+      const profile = this.db.prepare(`SELECT username, created_at, timezone FROM installation_owner
+        JOIN installation_setup USING (singleton) WHERE id = ?`).get(ownerId)
+      return {
+        status: result, domain: request.domain, legalHold, retentionDays: privacyRetentionMs / 86400000,
+        profile, activities: activity, nextAfter: more ? activity.at(-1)?.sequence : null,
+      }
+    })
+  }
+
+  verifySetupAudit(token: string) {
+    return this.transaction(() => {
+      const ownerId = this.setupSessionOwner(token, true)
+      if (!ownerId || this.decideOwner(ownerId, 'setup.audit.read').code !== 'allowed') return 'unauthorized'
+      if (!this.auditKey) return 'anchor_unavailable'
+      const anchor = checkGuardAnchor(this.db, this.instanceId, this.auditKey)
+      if (!anchor) return 'anchor_unavailable'
+      verifyGuardReceipts(this.db, this.instanceId, anchor)
+      return { instanceId: this.instanceId, format: guardHeadFormat, ...anchor }
+    })
+  }
+
+  exportSetupAudit(token: string, after: number, checkpoint?: GuardCheckpoint) {
+    return this.transaction(() => {
+      const ownerId = this.setupSessionOwner(token, true)
+      if (!ownerId || this.decideOwner(ownerId, 'setup.audit.read').code !== 'allowed') return 'unauthorized'
+      if (!Number.isSafeInteger(after) || after < 0 || (!checkpoint && after !== 0)) return 'invalid_cursor'
+      if (!this.auditKey) return 'anchor_unavailable'
+      const anchor = checkGuardAnchor(this.db, this.instanceId, this.auditKey)
+      if (!anchor) return 'anchor_unavailable'
+      verifyGuardReceipts(this.db, this.instanceId, anchor)
+      if (checkpoint && !matchesGuardCheckpoint(this.db, this.instanceId, this.auditKey, checkpoint, anchor)) {
+        return 'checkpoint_mismatch'
+      }
+      const head = checkpoint ?? { instanceId: this.instanceId, format: guardHeadFormat, ...anchor }
+      if (after > head.sequence) return 'invalid_cursor'
+      return {
+        format: 'nodeveyr:guard-export:v1',
+        head: { instanceId: head.instanceId, format: head.format, sequence: head.sequence,
+          digest: head.digest, authenticator: head.authenticator },
+        after,
+        ...this.readAuditPage(ownerId, after, head.sequence),
+      }
+    })
+  }
+
+  private readAuditPage(ownerId: string, after: number, through: number) {
+    const limit = 5
+    const events = this.db.prepare(`
+      SELECT audit.sequence AS sequence, audit.operation_id AS operationId,
+        audit.occurred_at AS occurredAt, audit.outcome,
+        operation.action, operation.result, operation.policy_revision AS policyRevision
+      FROM guard_audit AS audit
+      JOIN guard_operations AS operation ON operation.id = audit.operation_id
+      WHERE operation.actor_id = ? AND operation.tenant = ? AND operation.node = ?
+        AND audit.sequence > ? AND audit.sequence <= ?
+      ORDER BY audit.sequence
+      LIMIT ?
+    `).all(ownerId, this.instanceId, this.instanceId, after, through, limit + 1)
+    const page = events.slice(0, limit)
+    return { events: page, nextAfter: events.length > limit ? (page.at(-1)?.sequence ?? null) : null }
   }
 
   revokeSetupSession(token: string): void {
@@ -406,62 +672,95 @@ export class SetupStore {
     return Boolean(this.db.prepare('SELECT 1 FROM staged_game_license WHERE singleton = 1').get())
   }
 
-  advanceGameSetup(token: string, action: 'stage' | 'defer', seal?: (ownerId: string) => Buffer, idempotencyKey?: string) {
+  advanceGameSetup(token: string, action: 'stage' | 'defer', license?: StagedLicense, idempotencyKey?: string) {
     return this.transaction(() => {
       const ownerId = this.setupSessionOwner(token, true)
       if (!ownerId) return 'unauthorized'
       const phase = this.phase()
       if (action === 'stage') {
-        if (phase !== 'secret_staging' || !seal) return 'wrong_phase'
+        if (!license || (idempotencyKey === undefined && phase !== 'secret_staging')) return 'wrong_phase'
         const { step_up_at: verifiedAt } = this.db.prepare('SELECT step_up_at FROM setup_session WHERE singleton = 1').get() ?? {}
-        const now = this.now()
-        const recent = typeof verifiedAt === 'number' && verifiedAt <= now && now - verifiedAt < stepUpLifetimeMs
-        const decision = this.decideOwner(ownerId, 'setup.license.write', recent ? 'recent' : 'none')
-        if (decision.code !== 'allowed') return decision.code === 'denied' ? 'unauthorized' : decision.code
-        this.db.prepare('INSERT INTO staged_game_license VALUES (1, ?, ?)').run(ownerId, seal(ownerId))
-        this.db.exec("UPDATE installation_setup SET phase = 'allocation_readiness' WHERE singleton = 1")
-        return 'allocation_readiness'
+        const decision = this.decideOwner(ownerId, 'setup.license.write', this.recentStepUp(verifiedAt, this.now()))
+        if (decision.code !== 'allowed') return decision.code === 'step_up_required' ? decision.code : 'unauthorized'
+        return this.journalGuardOperation({
+          ownerId, action: 'setup.license.write', revision: decision.policyRevision,
+          key: idempotencyKey ?? randomUUID(), result: 'allocation_readiness',
+          request: ['game-license', 'fxserver', license.fingerprint],
+          ready: phase === 'secret_staging',
+          apply: () => {
+            this.db.prepare('INSERT INTO staged_game_license VALUES (1, ?, ?)').run(ownerId, license.seal(ownerId))
+            this.db.exec("UPDATE installation_setup SET phase = 'allocation_readiness' WHERE singleton = 1")
+          },
+        })
       }
       const decision = this.decideOwner(ownerId, 'setup.defer')
       if (decision.code !== 'allowed') return 'unauthorized'
       if (phase === 'game_deferred' && idempotencyKey === undefined) return phase
-      return this.journalGameDeferral(ownerId, decision.policyRevision, idempotencyKey ?? randomUUID())
+      return this.journalGuardOperation({
+        ownerId, action: 'setup.defer', revision: decision.policyRevision,
+        key: idempotencyKey ?? randomUUID(), result: 'game_deferred', request: [], ready: true,
+        apply: () => this.db.exec("UPDATE installation_setup SET phase = 'game_deferred' WHERE singleton = 1 AND phase <> 'game_deferred'"),
+      })
     })
   }
 
-  private journalGameDeferral(ownerId: string, revision: number, key: string) {
+  private journalGuardOperation<Result extends string>(operation: {
+    ownerId: string
+    action: GuardAction
+    revision: number
+    key: string
+    result: Result
+    request: string[]
+    ready: boolean
+    rejectReplay?: boolean
+    apply: () => void
+  }) {
+    const { ownerId, action, revision, key, result, request, ready, apply } = operation
+    const anchor = checkGuardAnchor(this.db, this.instanceId, this.auditKey)
+    if (this.auditKey && !anchor) throw new Error('Missing audit authenticator')
     const target = this.instanceId
-    const action = 'setup.defer'
-    const result = 'game_deferred'
     const keyDigest = tokenDigest(key).toString('hex')
-    const requestDigest = createHash('sha256').update(JSON.stringify([ownerId, target, target, action])).digest('hex')
+    const requestDigest = createHash('sha256').update(JSON.stringify([ownerId, target, target, action, ...request])).digest('hex')
     const existing = this.db.prepare(`SELECT request_digest, result FROM guard_operations
       WHERE actor_id = ? AND tenant = ? AND node = ? AND key_digest = ?`).get(ownerId, target, target, keyDigest)
-    if (existing) return existing.request_digest === requestDigest && existing.result === result ? result : 'operation_conflict'
+    if (existing) {
+      return !operation.rejectReplay && existing.request_digest === requestDigest && existing.result === result
+        ? result : 'operation_conflict'
+    }
+    if (!ready) return 'wrong_phase'
     const id = randomUUID()
     this.db.prepare('INSERT INTO guard_operations VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)')
       .run(id, ownerId, target, target, action, requestDigest, keyDigest, result, revision)
     const now = this.now()
     const eventScope = [id, ownerId, target, target, action, requestDigest, result, revision]
     this.appendGuardAudit(id, 'ACCEPTED', now, eventScope)
-    this.db.exec("UPDATE installation_setup SET phase = 'game_deferred' WHERE singleton = 1 AND phase <> 'game_deferred'")
+    apply()
     this.appendGuardAudit(id, 'CONFIRMED', now, eventScope)
+    if (this.auditKey) sealGuardAnchor(this.db, this.instanceId, this.auditKey, readGuardHead(this.db))
     return result
   }
 
   private appendGuardAudit(id: string, outcome: 'ACCEPTED' | 'CONFIRMED', now: number, eventScope: (string | number)[]) {
-    const previous = this.db.prepare('SELECT sequence, digest FROM guard_audit ORDER BY sequence DESC LIMIT 1').get()
-    const sequence = Number(previous?.sequence ?? 0) + 1
-    const previousDigest = typeof previous?.digest === 'string' ? previous.digest : '0'.repeat(64)
-    const digest = createHash('sha256').update(JSON.stringify([sequence, previousDigest, now, outcome, eventScope])).digest('hex')
+    const previous = readGuardHead(this.db)
+    const sequence = previous.sequence + 1
+    const previousDigest = previous.digest
+    const digest = auditReceiptDigest(sequence, previousDigest, now, outcome, eventScope)
     this.db.prepare('INSERT INTO guard_audit VALUES (?, ?, ?, ?, ?, ?)').run(sequence, id, now, outcome, previousDigest, digest)
   }
 
-  private decideOwner(ownerId: string, action: GuardAction, challenge?: GuardChallenge) {
+  private decideOwner(ownerId: string, action: GuardAction, challenge?: GuardChallenge, reason?: StaffInviteReason) {
     const scope = { tenant: this.instanceId, node: this.instanceId }
     return decideGuard({ ...scope, id: ownerId, role: 'owner' }, action, action === 'setup.license.write'
       ? { ...scope, resource: 'game-license', id: 'fxserver' }
-      : { ...scope, resource: 'installation', id: this.instanceId }, challenge)
+      : this.localInstallation(), challenge, reason)
+  }
+
+  private localInstallation(): GuardTarget {
+    return { tenant: this.instanceId, node: this.instanceId, resource: 'installation', id: this.instanceId }
+  }
+
+  private recentStepUp(verifiedAt: unknown, now: number): GuardChallenge {
+    return typeof verifiedAt === 'number' && verifiedAt <= now && now - verifiedAt < stepUpLifetimeMs ? 'recent' : 'none'
   }
 
   hasActiveClaim(token: string): boolean {
@@ -470,6 +769,7 @@ export class SetupStore {
 
   private replaceSetupSession(ownerId: string, now: number, verified = false, stepUpAt: number | null = null): string {
     const session = randomBytes(32).toString('hex')
+    this.db.exec('DELETE FROM setup_staff_access WHERE singleton = 1')
     this.db.prepare(`INSERT INTO setup_session (singleton, owner_id, digest, expires_at, mfa_verified, step_up_at)
       VALUES (1, ?, ?, ?, ?, ?)
       ON CONFLICT(singleton) DO UPDATE SET owner_id = excluded.owner_id,

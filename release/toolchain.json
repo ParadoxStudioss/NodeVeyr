@@ -4,7 +4,7 @@
   "node": "24.24.0",
   "nodeModuleABI": "137",
   "npm": "11.21.3",
-  "npmLockSha256": "3c6b9ef3f7148f51ceec7ae40cadf522aa5979f0e466ef432fe13a9a05cddfe4",
+  "npmLockSha256": "0353a016db57df2343e705fcaa2bba040046ab72319feeb5fbece10c411a95f8",
   "sqlite": "3.54.1",
   "sourceDateEpoch": 0,
   "goImage": "golang:1.26.12-bookworm@sha256:e3f6547f673c938b5f12db74f18a76c619f4c424cdd2939a56fd8b49d18e169c",

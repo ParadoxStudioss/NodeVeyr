@@ -9,6 +9,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/http/httputil"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -85,6 +86,28 @@ func (p *Panel) SetupPhase(ctx context.Context, session string) (*http.Response,
 
 func (p *Panel) SubmitSetup(ctx context.Context, path, session, idempotencyKey string, body io.Reader) (*http.Response, error) {
 	return p.setupRequest(ctx, http.MethodPost, path, session, idempotencyKey, body)
+}
+
+func (p *Panel) StaffEvents(w http.ResponseWriter, r *http.Request, session string) {
+	proxy := &httputil.ReverseProxy{
+		Transport: p.transport,
+		Rewrite: func(req *httputil.ProxyRequest) {
+			req.Out.URL.Scheme = "http"
+			req.Out.URL.Host = "panel.local"
+			req.Out.URL.Path = "/setup/staff/events"
+			req.Out.URL.RawPath = ""
+			req.Out.Host = "panel.local"
+			req.Out.Header = http.Header{
+				"Connection":               {"Upgrade"},
+				"Upgrade":                  {"websocket"},
+				"Sec-Websocket-Key":        {req.In.Header.Get("Sec-WebSocket-Key")},
+				"Sec-Websocket-Version":    {req.In.Header.Get("Sec-WebSocket-Version")},
+				"Authorization":            {"Bearer " + p.token},
+				"X-Nodeveyr-Setup-Session": {session},
+			}
+		},
+	}
+	proxy.ServeHTTP(w, r)
 }
 
 func (p *Panel) setupRequest(ctx context.Context, method, path, session, idempotencyKey string, body io.Reader) (*http.Response, error) {

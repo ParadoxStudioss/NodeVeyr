@@ -1,8 +1,9 @@
-import { lstatSync, mkdirSync, realpathSync } from 'node:fs'
+import type { KeyObject } from 'node:crypto'
+import { lstatSync, mkdirSync, realpathSync, statfsSync } from 'node:fs'
 import { isAbsolute, join } from 'node:path'
 import { SetupStore } from './setup-store.ts'
 
-export function openAppState(root: string, instanceId: string): SetupStore {
+export function openAppState(root: string, instanceId: string, key: KeyObject | null): SetupStore {
   const uid = process.geteuid?.()
   if (!uid || !isAbsolute(root) || root === '/' || realpathSync(root) !== root) {
     throw new Error('Invalid Panel data root')
@@ -33,5 +34,7 @@ export function openAppState(root: string, instanceId: string): SetupStore {
       throw new Error('Unsafe Panel database file')
     }
   }
-  return new SetupStore(database, Date.now, instanceId)
+  // Only enable WAL on the verified Linux ext filesystem used by the local data volume.
+  const journal = statfsSync(app).type === 0xef53 ? 'wal' : 'delete'
+  return new SetupStore(database, Date.now, instanceId, key, journal)
 }

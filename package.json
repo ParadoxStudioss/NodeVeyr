@@ -18,6 +18,7 @@
     "@axe-core/playwright": "4.14.1",
     "@playwright/test": "1.66.0",
     "@types/node": "24.19.5",
+    "@types/ws": "8.18.2",
     "esbuild": "0.28.2",
     "typescript": "5.9.3",
     "vite": "7.3.8"

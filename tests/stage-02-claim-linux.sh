@@ -204,9 +204,17 @@ if [[ -f $work/session ]]; then
   test "$(cat "$work/response")" = '{"phase":"secret_staging"}'
   status 403 --cookie "$work/resumed" -H 'Origin: https://untrusted.invalid' -H 'Content-Type: application/json' \
     --data-binary '{"license":"fixture-cli_license-2026"}' "$base/api/setup/license"
-  status 200 --cookie "$work/resumed" -H "Origin: $base" -H 'Content-Type: application/json' \
+  status 400 --cookie "$work/resumed" -H "Origin: $base" -H 'Content-Type: application/json' \
+    -H 'Idempotency-Key: stage-key-1' -H 'Idempotency-Key: stage-key-2' \
     --data-binary '{"license":"fixture-cli_license-2026"}' "$base/api/setup/license"
+  status 200 --cookie "$work/resumed" -H "Origin: $base" -H 'Content-Type: application/json' \
+    -H 'Idempotency-Key: stage-key-1' --data-binary '{"license":"fixture-cli_license-2026"}' "$base/api/setup/license"
   test "$(cat "$work/response")" = '{"phase":"allocation_readiness","licenseConfigured":true}'
+  status 200 --cookie "$work/resumed" -H "Origin: $base" -H 'Content-Type: application/json' \
+    -H 'Idempotency-Key: stage-key-1' --data-binary '{"license":"fixture-cli_license-2026"}' "$base/api/setup/license"
+  status 409 --cookie "$work/resumed" -H "Origin: $base" -H 'Content-Type: application/json' \
+    -H 'Idempotency-Key: stage-key-1' --data-binary '{"license":"fixture-overwrite"}' "$base/api/setup/license"
+  test "$(cat "$work/response")" = '{"code":"operation_conflict"}'
   status 409 --cookie "$work/resumed" -H "Origin: $base" -H 'Content-Type: application/json' \
     --data-binary '{"license":"fixture-overwrite"}' "$base/api/setup/license"
   stop
@@ -313,6 +321,214 @@ if [[ -f $work/session ]]; then
     -H 'Idempotency-Key: defer-key-1' --data-binary '{}' "$base/api/setup/defer"
   cmp -s "$work/deferred" "$work/response"
   echo 'Passed authenticated game deferral and same-key HTTPS replay.'
+  status 403 --cookie "$work/recovered" -H "Origin: $base" -H 'Content-Type: application/json' \
+    --data-binary '{}' "$base/api/setup/audit"
+  status 403 --cookie "$work/restored" -H 'Origin: https://untrusted.invalid' -H 'Content-Type: application/json' \
+    --data-binary '{}' "$base/api/setup/audit"
+  status 400 --cookie "$work/restored" -H "Origin: $base" -H 'Content-Type: application/json' \
+    --data-binary '{"tenant":"other-node"}' "$base/api/setup/audit"
+  status 200 --cookie "$work/restored" -H "Origin: $base" -H 'Content-Type: application/json' \
+    --data-binary '{"after":2}' "$base/api/setup/audit"
+  node --input-type=module -e '
+    import assert from "node:assert/strict"
+    import { readFileSync } from "node:fs"
+    const page = JSON.parse(readFileSync(0, "utf8"))
+    assert.equal(page.nextAfter, null)
+    assert.deepEqual(page.events.map(event => [event.sequence, event.action, event.outcome]), [
+      [3, "setup.defer", "ACCEPTED"], [4, "setup.defer", "CONFIRMED"],
+    ])
+    assert.deepEqual(Object.keys(page.events[0]),
+      ["sequence", "operationId", "occurredAt", "outcome", "action", "result", "policyRevision"])
+  ' < "$work/response"
+  status 403 --cookie "$work/recovered" -H "Origin: $base" -H 'Content-Type: application/json' \
+    --data-binary '{}' "$base/api/setup/audit/verify"
+  status 200 --cookie "$work/restored" -H "Origin: $base" -H 'Content-Type: application/json' \
+    --data-binary '{}' "$base/api/setup/audit/verify"
+  node --input-type=module -e '
+    import assert from "node:assert/strict"
+    import { readFileSync } from "node:fs"
+    const anchor = JSON.parse(readFileSync(0, "utf8"))
+    assert.equal(anchor.format, "nodeveyr:guard-head:v1")
+    assert.equal(anchor.sequence, 4)
+    assert.match(anchor.digest, /^[0-9a-f]{64}$/)
+    assert.match(anchor.authenticator, /^[0-9a-f]{64}$/)
+  ' < "$work/response"
+  echo 'Passed scoped audit reads and protected head verification. Rejected stale sessions, wrong origins and caller-supplied scope.'
+  mv "$work/response" "$work/audit-head"
+  status 403 --cookie "$work/recovered" -H "Origin: $base" -H 'Content-Type: application/json' \
+    --data-binary '{}' "$base/api/setup/audit/export"
+  status 403 --cookie "$work/restored" -H 'Origin: https://untrusted.invalid' -H 'Content-Type: application/json' \
+    --data-binary '{}' "$base/api/setup/audit/export"
+  status 400 --cookie "$work/restored" -H "Origin: $base" -H 'Content-Type: application/json' \
+    --data-binary '{"after":2}' "$base/api/setup/audit/export"
+  status 200 --cookie "$work/restored" -H "Origin: $base" -H 'Content-Type: application/json' \
+    --data-binary '{}' "$base/api/setup/audit/export"
+  node --input-type=module -e '
+    import assert from "node:assert/strict"
+    import { readFileSync, writeFileSync } from "node:fs"
+    const [directory] = process.argv.slice(1)
+    const page = JSON.parse(readFileSync(directory + "/response", "utf8"))
+    const head = JSON.parse(readFileSync(directory + "/audit-head", "utf8"))
+    assert.equal(page.format, "nodeveyr:guard-export:v1")
+    assert.deepEqual(page.head, head)
+    assert.deepEqual(page.events.map(event => event.sequence), [1, 2, 3, 4])
+    assert.deepEqual(Object.keys(page.events[0]),
+      ["sequence", "operationId", "occurredAt", "outcome", "action", "result", "policyRevision"])
+    writeFileSync(directory + "/audit-input", JSON.stringify({ after: 2, head }))
+    writeFileSync(directory + "/audit-bad-input", JSON.stringify({ head: { ...head, authenticator: "0".repeat(64) } }))
+  ' "$work"
+  status 200 --cookie "$work/restored" -H "Origin: $base" -H 'Content-Type: application/json' \
+    --data-binary "@$work/audit-input" "$base/api/setup/audit/export"
+  node --input-type=module -e '
+    import assert from "node:assert/strict"
+    import { readFileSync } from "node:fs"
+    const page = JSON.parse(readFileSync(0, "utf8"))
+    assert.equal(page.after, 2)
+    assert.deepEqual(page.events.map(event => event.sequence), [3, 4])
+  ' < "$work/response"
+  status 409 --cookie "$work/restored" -H "Origin: $base" -H 'Content-Type: application/json' \
+    --data-binary "@$work/audit-bad-input" "$base/api/setup/audit/export"
+  echo 'Passed owner-scoped redacted audit export and checkpoint replay over trusted TLS.'
+  status 403 -H "Origin: $base" -H 'Content-Type: application/json' \
+    --data-binary '{"reason":"setup_support"}' "$base/api/setup/staff/invite"
+  status 400 --cookie "$work/restored" -H "Origin: $base" -H 'Content-Type: application/json' \
+    --data-binary '{}' "$base/api/setup/staff/invite"
+  status 201 --cookie "$work/restored" -H "Origin: $base" -H 'Content-Type: application/json' \
+    -H 'Idempotency-Key: staff-invite-key' --data-binary '{"reason":"setup_support"}' "$base/api/setup/staff/invite"
+  node --input-type=module -e '
+    import { readFileSync } from "node:fs"
+    const { invitation } = JSON.parse(readFileSync(0, "utf8"))
+    process.stdout.write(JSON.stringify({ invitation }))
+  ' < "$work/response" > "$work/staff-invitation"
+  status 409 --cookie "$work/restored" -H "Origin: $base" -H 'Content-Type: application/json' \
+    -H 'Idempotency-Key: staff-invite-key' --data-binary '{"reason":"configuration_review"}' "$base/api/setup/staff/invite"
+  status 201 --cookie-jar "$work/staff" -H "Origin: $base" -H 'Content-Type: application/json' \
+    --data-binary "@$work/staff-invitation" "$base/api/setup/staff/accept"
+  status 403 -H "Origin: $base" -H 'Content-Type: application/json' \
+    --data-binary "@$work/staff-invitation" "$base/api/setup/staff/accept"
+  status 403 --cookie "$work/restored" -H "Origin: $base" -H 'Content-Type: application/json' \
+    --data-binary '{}' "$base/api/setup/staff/snapshot"
+  status 403 --cookie "$work/staff" -H 'Origin: https://untrusted.invalid' -H 'Content-Type: application/json' \
+    --data-binary '{}' "$base/api/setup/staff/snapshot"
+  status 400 --cookie "$work/staff" -H "Origin: $base" -H 'Content-Type: application/json' \
+    --data-binary '{"node":"other"}' "$base/api/setup/staff/snapshot"
+  status 200 --cookie "$work/staff" -H "Origin: $base" -H 'Content-Type: application/json' \
+    --data-binary '{}' "$base/api/setup/staff/snapshot"
+  test "$(cat "$work/response")" = '{"phase":"game_deferred","licenseConfigured":true}'
+  for forbidden in defer audit/export staff/revoke; do
+    status 403 --cookie "$work/staff" -H "Origin: $base" -H 'Content-Type: application/json' \
+      --data-binary '{}' "$base/api/setup/$forbidden"
+  done
+  status 403 --cookie "$work/staff" -H "Origin: $base" -H 'Content-Type: application/json' \
+    --data-binary '{"reason":"setup_support"}' "$base/api/setup/staff/invite"
+  status 200 --cookie "$work/restored" -H "Origin: $base" -H 'Content-Type: application/json' \
+    --data-binary '{}' "$base/api/setup/audit/verify"
+  node --input-type=module -e '
+    import assert from "node:assert/strict"
+    import { readFileSync } from "node:fs"
+    assert.equal(JSON.parse(readFileSync(0, "utf8")).sequence, 6)
+  ' < "$work/response"
+  NODE_EXTRA_CA_CERTS="$work/cert.pem" node --input-type=module - "$base" "$work" <<'NODE'
+import assert from 'node:assert/strict'
+import { once } from 'node:events'
+import { readFileSync } from 'node:fs'
+import WebSocket from 'ws'
+
+const [, , base, directory] = process.argv
+const url = base.replace('https://', 'wss://') + '/api/setup/staff/events'
+const readCookie = name => readFileSync(directory + '/' + name, 'utf8').trim().split('\n')
+  .filter(line => line.startsWith('#HttpOnly_'))
+  .map(line => line.split('\t').slice(-2).join('=')).join('; ')
+const staff = readCookie('staff')
+const owner = readCookie('restored')
+const connect = (cookie, origin = base, endpoint = url) =>
+  new WebSocket(endpoint, { origin, headers: { Cookie: cookie }, handshakeTimeout: 2500 })
+async function denied(cookie, origin, endpoint) {
+  const ws = connect(cookie, origin, endpoint)
+  const [, response] = await once(ws, 'unexpected-response', { signal: AbortSignal.timeout(3000) })
+  ws.on('error', () => {})
+  response.resume()
+  ws.terminate()
+  assert.equal(response.statusCode, 403)
+}
+async function snapshot(ws) {
+  const [message] = await once(ws, 'message', { signal: AbortSignal.timeout(3000) })
+  assert.deepEqual(JSON.parse(message), { phase: 'game_deferred', licenseConfigured: true })
+}
+
+await denied(owner)
+await denied(staff, 'https://untrusted.invalid')
+await denied(staff, base, url + '?node=other')
+const live = connect(staff)
+try {
+  await snapshot(live)
+  const readOnly = connect(staff)
+  try {
+    await snapshot(readOnly)
+    const closed = once(readOnly, 'close', { signal: AbortSignal.timeout(3000) })
+    readOnly.send(JSON.stringify({ action: 'setup.defer', node: 'other' }))
+    assert.equal((await closed)[0], 1008)
+  } finally {
+    readOnly.terminate()
+  }
+  const current = await fetch(base + '/api/setup/audit/verify', {
+    method: 'POST', headers: { Origin: base, Cookie: owner, 'Content-Type': 'application/json' },
+    body: '{}', signal: AbortSignal.timeout(3000),
+  })
+  assert.equal(current.status, 200)
+  assert.equal((await current.json()).sequence, 6)
+  const closed = once(live, 'close', { signal: AbortSignal.timeout(3000) })
+  const revoked = await fetch(base + '/api/setup/staff/revoke', {
+    method: 'POST', headers: { Origin: base, Cookie: owner, 'Content-Type': 'application/json' },
+    body: '{}', signal: AbortSignal.timeout(3000),
+  })
+  assert.equal(revoked.status, 200)
+  await revoked.body.cancel()
+  assert.equal((await closed)[0], 1008)
+  await denied(staff)
+} finally {
+  live.terminate()
+}
+NODE
+  status 403 --cookie "$work/staff" -H "Origin: $base" -H 'Content-Type: application/json' \
+    --data-binary '{}' "$base/api/setup/staff/snapshot"
+  echo 'Passed scoped staff REST and WebSocket reads, replay denial, denied writes and live revocation.'
+  docker exec "$container" test -f /var/lib/nodeveyr/data/app/app.sqlite-wal
+  privacy() {
+    local expected=$1 data=$2
+    shift 2
+    status "$expected" -H "Origin: $base" -H 'Content-Type: application/json' \
+      --data-binary "$data" "$@" "$base/api/setup/privacy"
+  }
+  privacy 403 '{"operation":"export","domain":"setup"}' --cookie "$work/staff"
+  privacy 400 '{"operation":"export","domain":"setup","tenant":"other"}' --cookie "$work/restored"
+  privacy 200 '{"operation":"hold","enabled":true}' --cookie "$work/restored"
+  privacy 409 '{"operation":"delete","domain":"credentials"}' --cookie "$work/restored"
+  privacy 200 '{"operation":"export","domain":"credentials"}' --cookie "$work/restored"
+  node --input-type=module -e '
+    import assert from "node:assert/strict"
+    import { readFileSync } from "node:fs"
+    const page = JSON.parse(readFileSync(0, "utf8"))
+    assert.equal(page.legalHold, true)
+    assert.equal(page.retentionDays, 30)
+    assert.ok(page.activities.some(event => event.kind === "local_recovery"))
+    assert.deepEqual(Object.keys(page.profile), ["username", "created_at", "timezone"])
+  ' < "$work/response"
+  privacy 200 '{"operation":"hold","enabled":false}' --cookie "$work/restored"
+  privacy 200 '{"operation":"retention","domain":"credentials"}' --cookie "$work/restored"
+  privacy 200 '{"operation":"delete","domain":"credentials"}' --cookie "$work/restored" -H 'Idempotency-Key: privacy-delete'
+  privacy 200 '{"operation":"delete","domain":"credentials"}' --cookie "$work/restored" -H 'Idempotency-Key: privacy-delete'
+  privacy 200 '{"operation":"export","domain":"credentials"}' --cookie "$work/restored"
+  node --input-type=module -e '
+    import assert from "node:assert/strict"
+    import { readFileSync } from "node:fs"
+    const page = JSON.parse(readFileSync(0, "utf8"))
+    assert.deepEqual(page.activities, [])
+    assert.equal(page.legalHold, false)
+  ' < "$work/response"
+  status 200 --cookie "$work/restored" "$base/api/setup"
+  test "$(cat "$work/response")" = '{"phase":"game_deferred","canResume":true,"licenseConfigured":true}'
+  echo 'Passed owner-scoped privacy export, legal hold, retention, deletion and local volume WAL.'
   echo 'Passed origin-protected recovery code issuance, redemption after recreation and replay denial.'
   echo 'Passed origin-bound logout and server-side revocation, with the current session protected against stale logout.'
   echo 'Passed enrollment and post-enrollment replay denial, session rotation and masked license persistence.'

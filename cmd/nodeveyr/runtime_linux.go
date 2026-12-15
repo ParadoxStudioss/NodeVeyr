@@ -21,8 +21,9 @@ import (
 )
 
 type runtimeInspection struct {
-	Process fxserver.Snapshot    `json:"process"`
-	Console fxserver.ConsolePage `json:"console"`
+	Process fxserver.Snapshot     `json:"process"`
+	Console fxserver.ConsolePage  `json:"console"`
+	Bridge  fxserver.BridgeStatus `json:"bridge"`
 }
 
 func runtimeStatusHandler(panel *core.Panel, authority string, game *fxserver.Supervisor) http.HandlerFunc {
@@ -62,7 +63,7 @@ func runtimeInspectHandler(game *fxserver.Supervisor) http.HandlerFunc {
 		}
 		w.Header().Set("Content-Type", "application/json; charset=utf-8")
 		w.Header().Set("Cache-Control", "no-store")
-		_ = json.NewEncoder(w).Encode(runtimeInspection{Process: game.State(), Console: game.Console(after)})
+		_ = json.NewEncoder(w).Encode(runtimeInspection{Process: game.State(), Console: game.Console(after), Bridge: game.BridgeStatus()})
 	}
 }
 

@@ -38,6 +38,7 @@ type child struct {
 	tasks   chan string
 	done    chan struct{}
 	stdin   io.WriteCloser
+	bridge  *runtimeBridge
 }
 
 type Supervisor struct {
@@ -62,6 +63,15 @@ func (s *Supervisor) State() Snapshot {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.snapshot
+}
+
+func (s *Supervisor) BridgeStatus() BridgeStatus {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.current == nil || s.snapshot.State != "running" {
+		return BridgeStatus{State: "offline"}
+	}
+	return s.current.bridge.status(time.Now())
 }
 
 func (s *Supervisor) Console(after uint64) ConsolePage {
@@ -172,7 +182,20 @@ func (s *Supervisor) start(ctx context.Context, license []byte) error {
 	if err := os.Remove(scratch); err != nil {
 		return errors.New("FXServer temporary-directory preflight could not clean up")
 	}
-	launch, err := launchConfig(s.config, license)
+	if err := installBridge(s.config.Directory); err != nil {
+		return fmt.Errorf("install private FXServer Bridge: %w", err)
+	}
+	bridge, err := newRuntimeBridge(s.config.MaxClients)
+	if err != nil {
+		return err
+	}
+	started := false
+	defer func() {
+		if !started {
+			bridge.close()
+		}
+	}()
+	launch, err := launchConfig(s.config, license, bridge)
 	if err != nil {
 		return err
 	}
@@ -181,8 +204,9 @@ func (s *Supervisor) start(ctx context.Context, license []byte) error {
 		os.Remove(launch)
 		return err
 	}
-	stdout := &consoleWriter{stream: "stdout", secret: string(license), appendLine: s.record}
-	stderr := &consoleWriter{stream: "stderr", secret: string(license), appendLine: s.record}
+	secrets := []string{string(license), bridge.credential}
+	stdout := &consoleWriter{stream: "stdout", secrets: secrets, appendLine: s.record}
+	stderr := &consoleWriter{stream: "stderr", secrets: secrets, appendLine: s.record}
 	cmd.Stdout, cmd.Stderr = stdout, stderr
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
@@ -194,7 +218,8 @@ func (s *Supervisor) start(ctx context.Context, license []byte) error {
 		os.Remove(launch)
 		return err
 	}
-	process := &child{process: cmd.Process, tasks: make(chan string, 16), done: make(chan struct{}), stdin: stdin}
+	started = true
+	process := &child{process: cmd.Process, tasks: make(chan string, 16), done: make(chan struct{}), stdin: stdin, bridge: bridge}
 	s.mu.Lock()
 	s.current = process
 	s.snapshot.State = "running"
@@ -212,6 +237,7 @@ func (s *Supervisor) start(ctx context.Context, license []byte) error {
 
 func (s *Supervisor) reap(process *child, cmd *exec.Cmd, launch string, stdout, stderr *consoleWriter) {
 	result := cmd.Wait()
+	process.bridge.close()
 	// Sweep the process group if helpers outlived their leader.
 	_ = syscall.Kill(-process.process.Pid, syscall.SIGKILL)
 	stdout.flush()
@@ -295,6 +321,7 @@ func (s *Supervisor) stop(ctx context.Context) error {
 	default:
 	}
 	s.mu.Unlock()
+	running.bridge.close()
 	if waitForChild(ctx, running.done, s.grace) {
 		return nil
 	}
@@ -338,7 +365,7 @@ func (r Runtime) command(directory, config string) (*exec.Cmd, error) {
 	return cmd, nil
 }
 
-func launchConfig(config GameConfig, license []byte) (string, error) {
+func launchConfig(config GameConfig, license []byte, bridge *runtimeBridge) (string, error) {
 	addr, err := config.Allocation.address()
 	if err != nil {
 		return "", err
@@ -361,7 +388,10 @@ ensure chat
 ensure spawnmanager
 ensure basic-gamemode
 ensure fivem-map-skater
-`, license, addr, addr, config.MaxClients, config.GameBuild)
+set nodeveyr_bridge_port %s
+set nodeveyr_bridge_credential "%s"
+ensure nodeveyr_bridge
+`, license, addr, addr, config.MaxClients, config.GameBuild, bridge.port(), bridge.credential)
 	if err := errors.Join(writeErr, file.Close()); err != nil {
 		os.Remove(file.Name())
 		return "", err

@@ -16,7 +16,7 @@ const (
 var (
 	ansiSequence   = regexp.MustCompile(`\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(\x07|\x1b\\)`)
 	licenseShape   = regexp.MustCompile(`(?i)\bcfxk_[a-z0-9_-]+`)
-	privateSetting = regexp.MustCompile(`(?i)\b(sv_licensekey(token)?|steam_webapikey|rcon_password)\b`)
+	privateSetting = regexp.MustCompile(`(?i)\b(sv_licensekey(token)?|steam_webapikey|rcon_password|nodeveyr_bridge_credential)\b`)
 )
 
 type ConsoleLine struct {
@@ -34,7 +34,7 @@ type ConsolePage struct {
 
 type consoleWriter struct {
 	stream     string
-	secret     string
+	secrets    []string
 	appendLine func(string, string)
 	line       []byte
 	overflow   bool
@@ -79,8 +79,8 @@ func (w *consoleWriter) flush() {
 		if privateSetting.MatchString(text) {
 			text = "[private setting omitted]"
 		} else {
-			if w.secret != "" {
-				text = strings.ReplaceAll(text, w.secret, "[redacted]")
+			for _, secret := range w.secrets {
+				text = strings.ReplaceAll(text, secret, "[redacted]")
 			}
 			text = licenseShape.ReplaceAllString(text, "[redacted]")
 		}

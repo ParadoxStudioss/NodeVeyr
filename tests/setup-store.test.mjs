@@ -724,6 +724,28 @@ test('a later migration conflict rolls back the full upgrade and keeps the exist
   }
 })
 
+test('runtime admission binds a recent owner session, generation and one-time receipt', t => {
+  const path = fixtureDatabase(t)
+  let now = 4_000_000_000
+  const store = new SetupStore(path, () => now, 'node-a', createSecretKey(Buffer.alloc(32, 7)))
+  try {
+    const claimed = store.claimOwner(store.issueClaim().token, owner)
+    store.enrollmentSecret(claimed, () => Buffer.from('synthetic enrolled seed'))
+    const { session } = store.confirmEnrollment(claimed, () => 10)
+    const request = { effect: 'restart', generation: 1, fingerprint: '0'.repeat(64), operationId: '80000000-0000-4000-8000-000000000001' }
+    const staff = store.acceptStaffInvite(store.issueStaffInvite(session, 'setup_support').invitation)
+    assert.equal(store.admitRuntimeEffect(staff.session, request), 'unauthorized')
+    now += 5 * 60 * 1000
+    assert.equal(store.admitRuntimeEffect(session, request), 'step_up_required')
+    const verified = store.stepUpSetup(session, () => 11).session
+    assert.equal(store.admitRuntimeEffect(verified, request), 'admitted')
+    const after = store.verifySetupAudit(verified)
+    assert.equal(store.admitRuntimeEffect(verified, request), 'operation_conflict')
+    assert.equal(store.admitRuntimeEffect(verified, { ...request, generation: 2 }), 'operation_conflict')
+    assert.deepEqual(store.verifySetupAudit(verified), after)
+  } finally { store.close() }
+})
+
 test('privacy export, hold and deletion leave the audit chain and installation authority intact', t => {
   const path = fixtureDatabase(t)
   let now = 4_000_000_000

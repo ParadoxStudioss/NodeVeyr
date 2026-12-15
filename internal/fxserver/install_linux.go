@@ -32,11 +32,11 @@ type Runtime struct {
 
 func storeDirectory(data string) string { return filepath.Join(data, "runtime", "fxserver") }
 
-func Install(ctx context.Context, data string, pin Pin) (Runtime, error) {
-	return install(ctx, data, pin, publicClient(nil), checkStorage)
+func Install(ctx context.Context, data string, pin Pin, report func(string, int64)) (Runtime, error) {
+	return install(ctx, data, pin, publicClient(nil), checkStorage, report)
 }
 
-func install(ctx context.Context, data string, pin Pin, client *http.Client, reserve func(string) error) (Runtime, error) {
+func install(ctx context.Context, data string, pin Pin, client *http.Client, reserve func(string) error, report func(string, int64)) (Runtime, error) {
 	if err := pin.validate(); err != nil {
 		return Runtime{}, err
 	}
@@ -45,6 +45,9 @@ func install(ctx context.Context, data string, pin Pin, client *http.Client, res
 		return Runtime{}, err
 	}
 	if active, err := Active(data); err == nil && active.Receipt.Pin.Build == pin.Build && active.Receipt.Pin.SHA256 == pin.SHA256 {
+		if report != nil {
+			report("installed", active.Receipt.Bytes)
+		}
 		return active, nil
 	} else if err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return Runtime{}, err
@@ -62,7 +65,7 @@ func install(ctx context.Context, data string, pin Pin, client *http.Client, res
 		if err := reserve(store); err != nil {
 			return Runtime{}, err
 		}
-		installed, err = stageRelease(ctx, store, destination, client, pin)
+		installed, err = stageRelease(ctx, store, destination, client, pin, report)
 		if err != nil {
 			return Runtime{}, err
 		}
@@ -75,6 +78,9 @@ func install(ctx context.Context, data string, pin Pin, client *http.Client, res
 	}
 	if err := writePointer(store, installed.Receipt); err != nil {
 		return Runtime{}, err
+	}
+	if report != nil {
+		report("activated", installed.Receipt.Bytes)
 	}
 	return installed, nil
 }
@@ -129,7 +135,10 @@ func checkStorage(directory string) error {
 	return nil
 }
 
-func stageRelease(ctx context.Context, store, destination string, client *http.Client, pin Pin) (Runtime, error) {
+func stageRelease(ctx context.Context, store, destination string, client *http.Client, pin Pin, report func(string, int64)) (Runtime, error) {
+	if report != nil {
+		report("resolving", 0)
+	}
 	address, err := resolveArtifact(ctx, client, pin)
 	if err != nil {
 		return Runtime{}, err
@@ -140,9 +149,15 @@ func stageRelease(ctx context.Context, store, destination string, client *http.C
 	}
 	defer os.RemoveAll(stage)
 	archive := filepath.Join(stage, "fx.tar.xz")
+	if report != nil {
+		report("downloading", 0)
+	}
 	size, err := downloadPinned(ctx, client, address, archive, pin.SHA256, maxCompressedBytes)
 	if err != nil {
 		return Runtime{}, err
+	}
+	if report != nil {
+		report("extracting", size)
 	}
 	tree := filepath.Join(stage, "tree")
 	if err := os.Mkdir(tree, 0o700); err != nil {

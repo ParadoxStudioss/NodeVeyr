@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -130,6 +131,60 @@ func (p *Panel) IssueClaim(ctx context.Context) (*http.Response, error) {
 
 func (p *Panel) RecoverOwner(ctx context.Context) (*http.Response, error) {
 	return p.request(ctx, http.MethodPost, "/operator/setup-recover-owner", nil)
+}
+
+func (p *Panel) GameLicense(ctx context.Context) ([]byte, error) {
+	response, err := p.request(ctx, http.MethodGet, "/operator/game-license", nil)
+	if err != nil {
+		return nil, err
+	}
+	defer response.Body.Close()
+	if response.StatusCode != http.StatusOK || response.Header.Get("Content-Type") != "application/octet-stream" {
+		return nil, errors.New("stage the Cfx license through protected owner setup")
+	}
+	license, err := io.ReadAll(io.LimitReader(response.Body, 129))
+	if err != nil || len(license) > 128 {
+		clear(license)
+		return nil, errors.New("the staged Cfx license could not be read")
+	}
+	return license, nil
+}
+
+func (p *Panel) CanReadRuntime(ctx context.Context, session string, console bool) (bool, error) {
+	endpoint := "/operator/runtime-status"
+	if console {
+		endpoint = "/operator/runtime-console"
+	}
+	response, err := p.setupRequest(ctx, http.MethodGet, endpoint, session, "", nil)
+	if err != nil {
+		return false, err
+	}
+	defer response.Body.Close()
+	if response.StatusCode == http.StatusForbidden {
+		return false, nil
+	}
+	if response.StatusCode != http.StatusNoContent {
+		return false, errors.New("the runtime authorization response was unavailable")
+	}
+	return true, nil
+}
+
+func (p *Panel) AdmitRuntimeEffect(ctx context.Context, session string, body io.Reader) (int, string, error) {
+	response, err := p.setupRequest(ctx, http.MethodPost, "/operator/runtime-admit", session, "", body)
+	if err != nil {
+		return 0, "", err
+	}
+	defer response.Body.Close()
+	if response.StatusCode == http.StatusNoContent {
+		return response.StatusCode, "", nil
+	}
+	var denied struct {
+		Code string `json:"code"`
+	}
+	if err := json.NewDecoder(io.LimitReader(response.Body, 512)).Decode(&denied); err != nil {
+		return 0, "", err
+	}
+	return response.StatusCode, denied.Code, nil
 }
 
 func (p *Panel) request(ctx context.Context, method, path string, body io.Reader) (*http.Response, error) {

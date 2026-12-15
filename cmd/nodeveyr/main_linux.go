@@ -19,6 +19,7 @@ import (
 
 	"nodeveyr.local/core/internal/bootstrap"
 	"nodeveyr.local/core/internal/core"
+	"nodeveyr.local/core/internal/fxserver"
 )
 
 const defaultReserve = 64 * 1024 * 1024
@@ -38,7 +39,7 @@ func main() {
 }
 
 func run(args []string) error {
-	const usage = "usage: nodeveyr {serve|doctor|setup-claim|setup-recover-owner|runtime-install|runtime-configure|config-preview}"
+	const usage = "usage: nodeveyr {serve|doctor|setup-claim|setup-recover-owner|runtime-install|runtime-configure|runtime-inspect|config-preview}"
 	if len(args) == 0 {
 		return errors.New(usage)
 	}
@@ -49,6 +50,8 @@ func run(args []string) error {
 		return runRuntimeInstall(args[1:])
 	case "runtime-configure":
 		return runRuntimeConfigure(args[1:])
+	case "runtime-inspect":
+		return runRuntimeInspect(args[1:])
 	case "config-preview":
 		return runConfigPreview(args[1:])
 	case "serve", "doctor":
@@ -66,6 +69,7 @@ func run(args []string) error {
 	certPath := options.String("tls-cert", "", "PEM certificate for the loopback HTTPS listener")
 	keyPath := options.String("tls-key", "", "PEM key for the loopback HTTPS listener")
 	appKeyPath := options.String("app-key-file", "", "32-byte app credential key readable only by the workload user")
+	startGame := options.Bool("start-game", false, "start the installed and configured FXServer with the staged license")
 	minFree := options.Uint64("min-free-bytes", defaultReserve, "required bytes available on the data volume")
 	if err := options.Parse(args[1:]); err != nil {
 		return err
@@ -123,6 +127,27 @@ func run(args []string) error {
 		return bootstrap.Failure{Code: "PANEL_START", Message: "Check that the package can launch and its data path fits a Unix socket."}
 	}
 	defer panel.Close()
+	game, gameErr := loadConfiguredGame(instance.Root)
+	if *startGame && gameErr != nil {
+		return gameErr
+	}
+	if *startGame {
+		if err := startConfiguredGame(ctx, game, panel); err != nil {
+			return err
+		}
+	}
+	if game != nil {
+		restartContext, stopRestartScheduler := context.WithCancel(ctx)
+		go game.RunRestartSchedule(restartContext, panel.GameLicense)
+		defer func() {
+			stopRestartScheduler()
+			shutdown, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+			defer cancel()
+			if err := game.Stop(shutdown); err != nil {
+				fmt.Fprintln(os.Stderr, "FXServer shutdown did not finish cleanly.")
+			}
+		}()
+	}
 
 	var authority string
 	if tlsConfig != nil {
@@ -133,13 +158,13 @@ func run(args []string) error {
 				authority = "[" + authority + "]"
 			}
 		}
-		operator, err := startSetupOperator(instance.Root, panel)
+		operator, err := startSetupOperator(instance.Root, panel, game)
 		if err != nil {
 			return bootstrap.Failure{Code: "OPERATOR_UNAVAILABLE", Message: "Check the private operator socket and data directory permissions."}
 		}
 		defer operator.Close()
 	}
-	handler, err := browserHandler(filepath.Join(runtimeDir, "public"), panel, authority)
+	handler, err := browserHandler(filepath.Join(runtimeDir, "public"), panel, authority, game)
 	if err != nil {
 		return bootstrap.Failure{Code: "ASSETS_INVALID", Message: "Restore the packaged browser assets and manifest."}
 	}
@@ -176,7 +201,7 @@ func run(args []string) error {
 	return nil
 }
 
-func browserHandler(public string, panel *core.Panel, setupAuthority string) (http.Handler, error) {
+func browserHandler(public string, panel *core.Panel, setupAuthority string, game *fxserver.Supervisor) (http.Handler, error) {
 	data, err := os.ReadFile(filepath.Join(public, "asset-manifest.json"))
 	if err != nil {
 		return nil, err
@@ -193,6 +218,9 @@ func browserHandler(public string, panel *core.Panel, setupAuthority string) (ht
 	mux := http.NewServeMux()
 	if setupAuthority != "" {
 		registerSetupRoutes(mux, panel, setupAuthority)
+		mux.HandleFunc("GET /api/runtime/status", runtimeStatusHandler(panel, setupAuthority, game))
+		mux.HandleFunc("GET /api/runtime/console", runtimeConsoleHandler(panel, setupAuthority, game))
+		mux.HandleFunc("POST /api/runtime/effect", runtimeEffectHandler(panel, setupAuthority, game))
 	}
 	mux.HandleFunc("GET /health/live", func(w http.ResponseWriter, _ *http.Request) {
 		reply(w, http.StatusOK, map[string]any{"version": core.SchemaVersion, "live": true})

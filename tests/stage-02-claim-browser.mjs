@@ -161,6 +161,16 @@ try {
   await anonymous.getByRole('button', { name: 'Confirm authenticator' }).click()
   await expect(anonymous.getByRole('heading', { name: 'Game setup deferred' })).toBeVisible()
   await expect(anonymous.getByText('FXServer license saved.')).toBeVisible()
+  step = 'checking the owner runtime status'
+  await expect(anonymous.getByRole('heading', { name: 'FXServer process' })).toBeVisible()
+  await expect(anonymous.getByRole('status').filter({ hasText: 'FXServer supervision is inactive' })).toBeVisible()
+  const [runtimeStatus] = await Promise.all([
+    anonymous.waitForResponse(item => item.url().endsWith('/api/runtime/status')),
+    anonymous.getByRole('button', { name: 'Refresh process status' }).click(),
+  ])
+  expect(runtimeStatus.status()).toBe(200)
+  expect(await runtimeStatus.json()).toEqual({ state: 'inactive' })
+  console.log('Passed Chromium owner runtime status and refresh on the inactive game fixture.')
   console.log('Passed Chromium owner claim, MFA, sign-out, recovery codes, masked license, and owner credential change.')
 } catch (error) {
   if (step === 'opening the loopback setup form') throw error

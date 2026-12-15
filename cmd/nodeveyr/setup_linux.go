@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"nodeveyr.local/core/internal/core"
+	"nodeveyr.local/core/internal/fxserver"
 )
 
 const (
@@ -254,7 +255,7 @@ func operatorPath(data string) string {
 	return filepath.Join(data, "run", "operator", "setup.sock")
 }
 
-func startSetupOperator(data string, panel *core.Panel) (*http.Server, error) {
+func startSetupOperator(data string, panel *core.Panel, game *fxserver.Supervisor) (*http.Server, error) {
 	path := operatorPath(data)
 	directory := filepath.Dir(path)
 	if err := os.Mkdir(directory, 0o700); err != nil && !errors.Is(err, os.ErrExist) {
@@ -293,6 +294,9 @@ func startSetupOperator(data string, panel *core.Panel) (*http.Server, error) {
 		response, err := panel.RecoverOwner(r.Context())
 		writeSetupResponse(w, response, err)
 	})
+	if game != nil {
+		mux.HandleFunc("GET /runtime-inspect", runtimeInspectHandler(game))
+	}
 	server := &http.Server{
 		Handler: mux, ReadHeaderTimeout: time.Second, ReadTimeout: time.Second,
 		WriteTimeout: 2 * time.Second, MaxHeaderBytes: 2048,
@@ -338,19 +342,11 @@ func runSetupOperator(command string, args []string) error {
 	if endpoint == "recover-owner" && !confirm {
 		return errors.New("setup-recover-owner requires --confirm to revoke the owner's existing credentials")
 	}
-	path := operatorPath(*data)
-	info, err := os.Lstat(path)
-	if err != nil || info.Mode()&os.ModeSocket == 0 || info.Mode().Perm() != 0o600 ||
-		os.Geteuid() == 0 || int(info.Sys().(*syscall.Stat_t).Uid) != os.Geteuid() {
-		return fmt.Errorf("run %s as the workload UID while the HTTPS instance is ready", command)
+	client, err := localOperatorClient(*data, command)
+	if err != nil {
+		return err
 	}
-	transport := &http.Transport{
-		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
-			return (&net.Dialer{}).DialContext(ctx, "unix", path)
-		},
-	}
-	defer transport.CloseIdleConnections()
-	client := &http.Client{Transport: transport, Timeout: 2 * time.Second}
+	defer client.CloseIdleConnections()
 	response, err := client.Post("http://operator.local/"+endpoint, "", nil)
 	if err != nil {
 		return errors.New("the local setup operator is unavailable")
@@ -372,6 +368,21 @@ func runSetupOperator(command string, args []string) error {
 		return errors.New("the local setup operator could not issue a claim")
 	}
 	return json.NewEncoder(os.Stdout).Encode(claim)
+}
+
+func localOperatorClient(data, command string) (*http.Client, error) {
+	path := operatorPath(data)
+	info, err := os.Lstat(path)
+	if err != nil || info.Mode()&os.ModeSocket == 0 || info.Mode().Perm() != 0o600 ||
+		os.Geteuid() == 0 || int(info.Sys().(*syscall.Stat_t).Uid) != os.Geteuid() {
+		return nil, fmt.Errorf("run %s as the workload UID while the HTTPS instance is ready", command)
+	}
+	transport := &http.Transport{
+		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+			return (&net.Dialer{}).DialContext(ctx, "unix", path)
+		},
+	}
+	return &http.Client{Transport: transport, Timeout: 2 * time.Second}, nil
 }
 
 func printRecoveredOwner(response *http.Response) error {

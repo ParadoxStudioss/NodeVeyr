@@ -7,8 +7,8 @@ import { SchemaVersion, type PanelReady } from '@nodeveyr/contracts'
 import { openAppState } from './app-state.ts'
 import { OwnerClaim } from './owner-claim.ts'
 import { OwnerEnrollment } from './owner-enrollment.ts'
-import { readCredentialKey, sealCredential } from './credential-envelope.ts'
-import { privacyDomains, recoveryCodePattern, type PrivacyRequest } from './setup-store.ts'
+import { openCredential, readCredentialKey, sealCredential } from './credential-envelope.ts'
+import { privacyDomains, recoveryCodePattern, runtimeEffects, type PrivacyRequest, type RuntimeRequest } from './setup-store.ts'
 import { guardHeadFormat, type GuardCheckpoint } from './guard-audit.ts'
 import { attachStaffEvents } from './staff-events.ts'
 import { staffInviteReasons, type StaffInviteReason } from './guard.ts'
@@ -91,6 +91,15 @@ async function start() {
   const closeStaffEvents = attachStaffEvents(panel.server, authorizedPanel, appState)
   const ownerClaim = new OwnerClaim(appState)
   const enrollment = key ? new OwnerEnrollment(appState, key) : null
+  // This route is confined to the bearer-authenticated Core socket. No browser route forwards to it.
+  panel.get('/operator/game-license', (_request, reply) => {
+    const staged = appState.readStagedLicense()
+    if (!key || !staged) return reply.code(409).send({ code: 'game_license_required' })
+    const bytes = openCredential(key, 'nodeveyr:game-license:' + staged.ownerId, staged.envelope)
+    const clear = () => bytes.fill(0)
+    reply.raw.once('finish', clear).once('close', clear)
+    return reply.type('application/octet-stream').send(bytes)
+  })
   panel.get('/setup', request => {
     const phase = appState.phase()
     const session = request.headers['x-nodeveyr-setup-session']
@@ -100,6 +109,30 @@ async function start() {
         { phase, canResume: true, licenseConfigured: appState.hasStagedLicense() }
     }
     return { phase }
+  })
+  panel.get('/operator/runtime-status', (request, reply) => {
+    const session = request.headers['x-nodeveyr-setup-session']
+    return reply.code(typeof session === 'string' && appState.canReadRuntime(session, 'runtime.status.read') ? 204 : 403).send()
+  })
+  panel.get('/operator/runtime-console', (request, reply) => {
+    const session = request.headers['x-nodeveyr-setup-session']
+    return reply.code(typeof session === 'string' && appState.canReadRuntime(session, 'runtime.console.read') ? 204 : 403).send()
+  })
+  panel.post<{ Body: RuntimeRequest }>('/operator/runtime-admit', {
+    schema: { body: { type: 'object', additionalProperties: false,
+      required: ['effect', 'generation', 'fingerprint', 'operationId'], properties: {
+        effect: { type: 'string', enum: runtimeEffects },
+        generation: { type: 'integer', minimum: 0, maximum: Number.MAX_SAFE_INTEGER },
+        fingerprint: { type: 'string', pattern: '^[0-9a-f]{64}$' },
+        operationId: { type: 'string', pattern: '^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$' },
+      },
+    } },
+  }, (request, reply) => {
+    const session = request.headers['x-nodeveyr-setup-session']
+    const result = typeof session === 'string' ? appState.admitRuntimeEffect(session, request.body) : 'unauthorized'
+    if (result === 'admitted') return reply.code(204).send()
+    if (result === 'operation_conflict') return reply.code(409).send({ code: result })
+    return reply.code(403).send({ code: result === 'step_up_required' ? result : 'runtime_access_denied' })
   })
   panel.post('/operator/setup-claim', async (_request, reply) => {
     const claim = appState.issueClaim()

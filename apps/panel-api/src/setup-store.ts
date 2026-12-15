@@ -18,6 +18,13 @@ export const privacyDomains = ['setup', 'credentials'] as const
 type PrivacyDomain = typeof privacyDomains[number]
 export type PrivacyRequest = { operation: 'export', domain: PrivacyDomain, after?: number } |
   { operation: 'delete' | 'retention', domain: PrivacyDomain } | { operation: 'hold', enabled: boolean }
+export const runtimeEffects = ['start', 'stop', 'restart', 'command', 'schedule', 'cancel', 'postpone'] as const
+export interface RuntimeRequest {
+  effect: typeof runtimeEffects[number]
+  generation: number
+  fingerprint: string
+  operationId: string
+}
 const privacyRetentionMs = 30 * 24 * 60 * 60 * 1000
 const privacyPageSize = 100
 type VerifyTOTP = (ownerId: string, envelope: Uint8Array, now: number) => number | null
@@ -516,6 +523,31 @@ export class SetupStore {
     })
   }
 
+  canReadRuntime(token: string, action: 'runtime.status.read' | 'runtime.console.read') {
+    const ownerId = this.setupSessionOwner(token, true)
+    return ownerId !== null && this.decideOwner(ownerId, action).code === 'allowed'
+  }
+
+  admitRuntimeEffect(token: string, request: RuntimeRequest) {
+    return this.transaction(() => {
+      const ownerId = this.setupSessionOwner(token, true)
+      if (!ownerId) return 'unauthorized'
+      const action = request.effect === 'command' ? 'runtime.console.write' : 'runtime.lifecycle.write'
+      const session = this.db.prepare('SELECT step_up_at FROM setup_session WHERE singleton = 1').get()
+      const challenge = this.recentStepUp(session?.step_up_at, this.now())
+      const decision = this.decideOwner(ownerId, action, challenge)
+      if (decision.code !== 'allowed') return decision.code
+      // The confirmed audit receipt records the admission, not the external effect.
+      const admitted = `admitted:${request.effect}` as const
+      const result = this.journalGuardOperation({
+        ownerId, action, revision: decision.policyRevision, key: request.operationId,
+        result: admitted, request: [request.effect, String(request.generation), request.fingerprint],
+        ready: true, rejectReplay: true, apply: () => {},
+      })
+      return result === admitted ? 'admitted' : result
+    })
+  }
+
   applyPrivacyRequest(token: string, request: PrivacyRequest, idempotencyKey?: string) {
     return this.transaction(() => {
       const ownerId = this.setupSessionOwner(token, true)
@@ -670,6 +702,12 @@ export class SetupStore {
 
   hasStagedLicense(): boolean {
     return Boolean(this.db.prepare('SELECT 1 FROM staged_game_license WHERE singleton = 1').get())
+  }
+
+  readStagedLicense() {
+    const row = this.db.prepare('SELECT owner_id, envelope FROM staged_game_license WHERE singleton = 1').get()
+    return typeof row?.owner_id === 'string' && row.envelope instanceof Uint8Array
+      ? { ownerId: row.owner_id, envelope: row.envelope } : null
   }
 
   advanceGameSetup(token: string, action: 'stage' | 'defer', license?: StagedLicense, idempotencyKey?: string) {

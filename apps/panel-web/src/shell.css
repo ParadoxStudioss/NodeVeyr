@@ -194,3 +194,6 @@ dialog::backdrop { background: #050912bf; }
   *, *::before, *::after { animation-duration: 0s !important; transition-duration: 0s !important; scroll-behavior: auto !important; }
 }
 [data-reduce=true], [data-reduce=true] * { animation-duration: 0s !important; transition-duration: 0s !important; scroll-behavior: auto !important; }
+.runtime-actions { display: flex; flex-wrap: wrap; gap: .5rem; margin-block: .75rem; }
+.runtime-console { max-height: 18rem; margin-block: .5rem; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; }
+.runtime-console > div { content-visibility: auto; contain-intrinsic-size: auto 1.25rem; }

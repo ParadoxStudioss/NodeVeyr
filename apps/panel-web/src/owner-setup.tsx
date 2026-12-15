@@ -1,4 +1,4 @@
-import { useEffect, useState, type FormEvent, type ReactNode } from 'react'
+import { useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react'
 import wordmark from '../../../branding/logos/svg/nodeveyr-horizontal-dark.svg'
 
 type GamePhase = 'secret_staging' | 'allocation_readiness' | 'game_deferred'
@@ -20,6 +20,148 @@ const resumeErrors = new Map([
   [429, 'Wait a moment before trying again.'],
 ])
 
+const gameProcessStates = {
+  inactive: 'FXServer supervision is inactive',
+  stopped: 'FXServer is stopped',
+  running: 'FXServer process is running',
+  stopping: 'FXServer is stopping',
+  exited: 'FXServer exited',
+  failed: 'FXServer exited with an error',
+} as const
+
+function GameProcessStatus() {
+  const [revision, refresh] = useState(0)
+  const [message, setMessage] = useState('Checking FXServer process status…')
+  const [runtime, setRuntime] = useState<{ state: string; generation?: number; server?: { ready: boolean; players?: number }; restart?: { state: string; dueAt?: string } }>()
+  const [activity, setActivity] = useState('')
+  const [busy, setBusy] = useState(false)
+  const [stepUp, setStepUp] = useState(false)
+  const [follow, setFollow] = useState(true)
+  const [consolePage, setConsolePage] = useState<{ gap: boolean; lines: { cursor: number; text: string }[] }>({ gap: false, lines: [] })
+  const consoleRef = useRef<HTMLDivElement>(null)
+  const tailPinned = useRef(true)
+  useEffect(() => {
+    const output = consoleRef.current
+    if (output && follow && tailPinned.current) output.scrollTop = output.scrollHeight
+  }, [consolePage, follow])
+  useEffect(() => {
+    const request = new AbortController()
+    async function read() {
+      try {
+        const response = await fetch('/api/runtime/status', { signal: request.signal, cache: 'no-store' })
+        if (response.status === 403) {
+          setMessage('An authenticated owner session is required')
+          return
+        }
+        if (!response.ok) throw new Error('Runtime status unavailable')
+        const status = await response.json() as NonNullable<typeof runtime> & { build?: number }
+        const { state, build } = status
+        if (typeof state !== 'string' || !Object.hasOwn(gameProcessStates, state)) throw new Error('Invalid runtime status')
+        setRuntime(status)
+        const label = gameProcessStates[state as keyof typeof gameProcessStates]
+        setMessage(Number.isSafeInteger(build) ? `${label} (build ${build})` : label)
+        if (follow && state !== 'inactive') {
+          const output = await fetch('/api/runtime/console?after=0', { signal: request.signal, cache: 'no-store' })
+          if (output.ok) {
+            setConsolePage(await output.json() as typeof consolePage)
+          }
+        }
+      } catch {
+        if (!request.signal.aborted) setMessage('Unable to read FXServer process status')
+      }
+    }
+    void read()
+    const timer = window.setInterval(() => void read(), 3000)
+    return () => { request.abort(); window.clearInterval(timer) }
+  }, [revision, follow])
+
+  async function apply(effect: string, fields: { command?: string; delaySeconds?: number } = {}) {
+    if (runtime?.generation === undefined || busy) return
+    setBusy(true)
+    setActivity('')
+    try {
+      const response = await fetch('/api/runtime/effect', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' }, signal: AbortSignal.timeout(10000),
+        body: JSON.stringify({ effect, generation: runtime.generation, operationId: crypto.randomUUID(), ...fields }),
+      })
+      const result = await response.json() as { code?: string; result?: string; operationId?: string }
+      if (result.code === 'step_up_required') setStepUp(true)
+      else if (!response.ok) setActivity('The operation could not be completed. Check the current process status before retrying.')
+      else {
+        const label = result.result === 'queued' ? 'Console command queued' : result.result === 'plan_recorded' ? 'Restart plan saved' : 'Process state updated'
+        setActivity(result.operationId ? `${label} (${result.operationId})` : label)
+      }
+    } catch { setActivity('The operation could not be confirmed. Refresh the process status.') }
+    finally { setBusy(false); refresh(value => value + 1) }
+  }
+
+  async function verify(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault()
+    const form = event.currentTarget
+    const body = JSON.stringify(Object.fromEntries(new FormData(form)))
+    form.reset()
+    try {
+      const response = await fetch('/api/setup/mfa/step-up', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' }, body, signal: AbortSignal.timeout(4500),
+      })
+      if (!response.ok) throw new Error('Verification unavailable')
+      setStepUp(false)
+      setActivity('Authenticator verified. Retry the runtime operation.')
+    } catch { setActivity('Authenticator verification failed. Use a fresh code and try again.') }
+  }
+
+  const available = runtime?.generation !== undefined
+  const running = runtime?.state === 'running'
+  const planned = runtime?.restart?.state === 'scheduled' || runtime?.restart?.state === 'waiting_for_empty'
+  return <section aria-labelledby="fxserver-heading">
+    <h2 id="fxserver-heading">FXServer process</h2>
+    <p role="status">{message}</p>
+    <button className="secondary" type="button" onClick={() => refresh(value => value + 1)}>Refresh process status</button>
+    {runtime?.state === 'inactive' && <p>Install and configure the runtime from the local operator terminal, then restart NodeVeyr to load the configuration.</p>}
+    {available && <>
+      <p>{runtime?.server?.ready ? 'Vanilla resources are ready.' : 'Vanilla resources are waiting for readiness.'}</p>
+      <div className="runtime-actions">
+        <button type="button" disabled={busy || running} onClick={() => void apply('start')}>Start</button>
+        <button className="secondary" type="button" disabled={busy || !running} onClick={() => { if (window.confirm('Stop FXServer now?')) void apply('stop') }}>Stop</button>
+        <button className="secondary" type="button" disabled={busy || !running} onClick={() => { if (window.confirm('Restart FXServer now?')) void apply('restart') }}>Restart</button>
+      </div>
+      {stepUp && <form onSubmit={verify}>
+        <label>Authenticator code<input name="code" inputMode="numeric" autoComplete="one-time-code" pattern="[0-9]{6}" required /></label>
+        <button type="submit">Verify runtime access</button>
+      </form>}
+      <form onSubmit={event => {
+        event.preventDefault()
+        const minutes = Number(new FormData(event.currentTarget).get('delay'))
+        void apply(planned ? 'postpone' : 'schedule', { delaySeconds: minutes * 60 })
+      }}>
+        <label>Restart delay (minutes)<input name="delay" type="number" min="1" max="1440" defaultValue="5" required /></label>
+        <button type="submit" disabled={busy || !running}>{planned ? 'Postpone restart' : 'Schedule restart'}</button>
+        {planned && <button type="button" className="secondary" disabled={busy} onClick={() => void apply('cancel')}>Cancel restart</button>}
+      </form>
+      {planned && runtime?.restart?.dueAt && <p>Restart when the server is empty after {new Date(runtime.restart.dueAt).toLocaleTimeString()}.</p>}
+      <h3>FXServer console</h3>
+      <button type="button" className="secondary" onClick={() => setFollow(value => !value)}>{follow ? 'Pause console updates' : 'Resume console updates'}</button>
+      <div className="runtime-console" ref={consoleRef} tabIndex={0} aria-label="FXServer console output" onScroll={event => {
+        const output = event.currentTarget
+        tailPinned.current = output.scrollHeight - output.scrollTop - output.clientHeight < 16
+      }}>
+        {consolePage.gap && <div>Earlier output has rotated.</div>}
+        {consolePage.lines.length === 0 && <div>No console output yet.</div>}
+        {consolePage.lines.map(line => <div key={line.cursor}>{line.text}</div>)}
+      </div>
+      <form onSubmit={event => {
+        event.preventDefault()
+        const command = String(new FormData(event.currentTarget).get('command') ?? '')
+        event.currentTarget.reset()
+        void apply('command', { command })
+      }}>
+        <label>Console command<input name="command" maxLength={140} required /></label>
+        <button type="submit" disabled={busy || !running}>Send command</button>
+      </form>
+      {activity && <p role="status">{activity}</p>}
+    </>}
+  </section>
+}
 export function OwnerSetup({ children }: { children: ReactNode }) {
   const https = window.location.protocol === 'https:'
   const [phase, setPhase] = useState<Phase>('loading')
@@ -409,6 +551,7 @@ export function OwnerSetup({ children }: { children: ReactNode }) {
         <h1 id="setup-title">Setup unavailable</h1>
         <button type="button" className="secondary" onClick={() => { setPhase('loading'); retry(value => value + 1) }}>Try again</button>
       </> : <h1 id="setup-title" role="status">Loading setup…</h1>}
+      {isGamePhase(phase) && !changingOwner && <GameProcessStatus />}
       {isGamePhase(phase) && !changingOwner && <details>
         <summary>Recovery codes</summary>
         {recoveryCodes.length ? <>

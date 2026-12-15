@@ -78,14 +78,14 @@ func TestInstallRecoversAcrossPointerSwitchAndRunsOffline(t *testing.T) {
 		t.Fatal(err)
 	}
 	destination := filepath.Join(store, releaseName(pin))
-	if _, err := stageRelease(ctx, store, destination, fixtureClient(body, int64(len(body))), pin); err != nil {
+	if _, err := stageRelease(ctx, store, destination, fixtureClient(body, int64(len(body))), pin, nil); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := Active(data); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("release selected before the atomic switch: %v", err)
 	}
 	for i := 0; i < 2; i++ {
-		installed, err := install(ctx, data, pin, offline, unusedReserve)
+		installed, err := install(ctx, data, pin, offline, unusedReserve, nil)
 		if err != nil || installed.Directory != destination {
 			t.Fatalf("offline install %d: %+v %v", i, installed, err)
 		}
@@ -102,7 +102,7 @@ func TestInstallPreservesActiveReleaseOnFailedReplacement(t *testing.T) {
 	ctx := context.Background()
 	space := func(string) error { return nil }
 	client := fixtureClient(body, int64(len(body)))
-	if _, err := install(ctx, data, pin, client, space); err != nil {
+	if _, err := install(ctx, data, pin, client, space, nil); err != nil {
 		t.Fatal(err)
 	}
 	replacement := pin
@@ -119,7 +119,7 @@ func TestInstallPreservesActiveReleaseOnFailedReplacement(t *testing.T) {
 		{"unapproved bytes", replacement, fixtureClient([]byte("changed"), 7), space},
 	} {
 		t.Run(scenario.name, func(t *testing.T) {
-			if _, err := install(ctx, data, scenario.pin, scenario.client, scenario.reserve); err == nil {
+			if _, err := install(ctx, data, scenario.pin, scenario.client, scenario.reserve, nil); err == nil {
 				t.Fatal("replacement unexpectedly installed")
 			}
 			active, err := Active(data)

@@ -140,7 +140,7 @@ func stageRelease(ctx context.Context, store, destination string, client *http.C
 	}
 	defer os.RemoveAll(stage)
 	archive := filepath.Join(stage, "fx.tar.xz")
-	size, err := download(ctx, client, address, archive, pin.SHA256)
+	size, err := downloadPinned(ctx, client, address, archive, pin.SHA256, maxCompressedBytes)
 	if err != nil {
 		return Runtime{}, err
 	}
@@ -178,34 +178,34 @@ func stageRelease(ctx context.Context, store, destination string, client *http.C
 	return Runtime{Directory: destination, Receipt: receipt}, nil
 }
 
-func download(ctx context.Context, client *http.Client, address, filename, digest string) (int64, error) {
+func downloadPinned(ctx context.Context, client *http.Client, address, filename, digest string, limit int64) (int64, error) {
 	request, err := http.NewRequestWithContext(ctx, http.MethodGet, address, nil)
-	if err != nil || !allowedArchiveURL(request.URL) {
-		return 0, errors.New("invalid Legacy download URL")
+	if err != nil {
+		return 0, err
 	}
 	response, err := client.Do(request)
 	if err != nil {
 		return 0, err
 	}
 	defer response.Body.Close()
-	if response.StatusCode != http.StatusOK || response.ContentLength > maxCompressedBytes {
-		return 0, fmt.Errorf("unexpected Legacy download response HTTP %d", response.StatusCode)
+	if response.StatusCode != http.StatusOK || response.ContentLength > limit {
+		return 0, fmt.Errorf("unexpected pinned download response HTTP %d", response.StatusCode)
 	}
 	file, err := os.OpenFile(filename, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
 	if err != nil {
 		return 0, err
 	}
 	hash := sha256.New()
-	n, copyErr := io.Copy(io.MultiWriter(file, hash), io.LimitReader(response.Body, maxCompressedBytes+1))
+	n, copyErr := io.Copy(io.MultiWriter(file, hash), io.LimitReader(response.Body, limit+1))
 	closeErr := file.Close()
 	if copyErr != nil || closeErr != nil {
 		return 0, errors.Join(copyErr, closeErr)
 	}
-	if n == 0 || n > maxCompressedBytes || response.ContentLength >= 0 && n != response.ContentLength {
-		return 0, errors.New("Legacy download was empty, incomplete or exceeded its byte limit")
+	if n == 0 || n > limit || response.ContentLength >= 0 && n != response.ContentLength {
+		return 0, errors.New("pinned download was empty, incomplete or exceeded its byte limit")
 	}
 	if hex.EncodeToString(hash.Sum(nil)) != digest {
-		return 0, errors.New("Legacy artifact does not match the approved SHA-256")
+		return 0, errors.New("download does not match the approved SHA-256")
 	}
 	return n, nil
 }

@@ -38,17 +38,22 @@ func main() {
 }
 
 func run(args []string) error {
+	const usage = "usage: nodeveyr {serve|doctor|setup-claim|setup-recover-owner|runtime-install|runtime-configure|config-preview}"
 	if len(args) == 0 {
-		return errors.New("usage: nodeveyr {serve|doctor|setup-claim|setup-recover-owner|runtime-install}")
+		return errors.New(usage)
 	}
 	switch args[0] {
 	case "setup-claim", "setup-recover-owner":
 		return runSetupOperator(args[0], args[1:])
 	case "runtime-install":
 		return runRuntimeInstall(args[1:])
+	case "runtime-configure":
+		return runRuntimeConfigure(args[1:])
+	case "config-preview":
+		return runConfigPreview(args[1:])
 	case "serve", "doctor":
 	default:
-		return errors.New("usage: nodeveyr {serve|doctor|setup-claim|setup-recover-owner|runtime-install}")
+		return errors.New(usage)
 	}
 	executable, err := os.Executable()
 	if err != nil {

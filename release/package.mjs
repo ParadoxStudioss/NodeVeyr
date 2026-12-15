@@ -3,8 +3,8 @@ import { execFileSync } from 'node:child_process'
 import { chmod, copyFile, lstat, mkdir, readFile, readdir, writeFile } from 'node:fs/promises'
 import { basename, join } from 'node:path'
 
-const [binary, destination, goLicense] = process.argv.slice(2)
-if (!binary || !destination) throw new Error('Usage: package.mjs <Go binary> <new output directory> <Go license> [--verify-only]')
+const [binary, destination, goLicense, xzLicense] = process.argv.slice(2)
+if (!binary || !destination) throw new Error('Usage: package.mjs <Go binary> <output directory> [<Go license> <XZ license>] [--verify-only]')
 const tree = join(destination, 'tree')
 const web = 'apps/panel-web/dist'
 const lock = JSON.parse(await readFile('package-lock.json', 'utf8'))
@@ -69,6 +69,11 @@ if (process.argv.includes('--verify-only')) {
   }
   notices.push('Go standard library', (await readFile(goLicense, 'utf8')).replaceAll('\r\n', '\n').trim())
   components.push({ type: 'library', name: 'Go standard library', version: pins.go, licenses: [{ license: { id: 'BSD-3-Clause' } }] })
+  const goMod = await readFile('go.mod', 'utf8')
+  const xzVersion = goMod.match(/^require github\.com\/ulikunitz\/xz (v[\d.]+)$/m)?.[1]
+  if (!xzVersion || !xzLicense) throw new Error('Missing reviewed XZ library version or license')
+  notices.push('github.com/ulikunitz/xz@' + xzVersion, (await readFile(xzLicense, 'utf8')).replaceAll('\r\n', '\n').trim())
+  components.push({ type: 'library', name: 'github.com/ulikunitz/xz', version: xzVersion, licenses: [{ license: { id: 'BSD-3-Clause' } }] })
   await writeFile(join(tree, 'THIRD_PARTY_NOTICES.txt'), notices.join('\n\n') + '\n')
   await writeFile(join(tree, 'sbom.json'), JSON.stringify({ bomFormat: 'CycloneDX', specVersion: '1.6', version: 1, components }, null, 2) + '\n')
   assertFileSet(await list(tree), payload)

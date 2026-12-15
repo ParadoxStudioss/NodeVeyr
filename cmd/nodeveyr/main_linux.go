@@ -39,14 +39,16 @@ func main() {
 
 func run(args []string) error {
 	if len(args) == 0 {
-		return errors.New("usage: nodeveyr {serve|doctor|setup-claim|setup-recover-owner}")
+		return errors.New("usage: nodeveyr {serve|doctor|setup-claim|setup-recover-owner|runtime-install}")
 	}
 	switch args[0] {
 	case "setup-claim", "setup-recover-owner":
 		return runSetupOperator(args[0], args[1:])
+	case "runtime-install":
+		return runRuntimeInstall(args[1:])
 	case "serve", "doctor":
 	default:
-		return errors.New("usage: nodeveyr {serve|doctor|setup-claim|setup-recover-owner}")
+		return errors.New("usage: nodeveyr {serve|doctor|setup-claim|setup-recover-owner|runtime-install}")
 	}
 	executable, err := os.Executable()
 	if err != nil {

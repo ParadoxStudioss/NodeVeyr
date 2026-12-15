@@ -1,10 +1,12 @@
 FROM --platform=linux/amd64 golang:1.26.12-bookworm@sha256:e3f6547f673c938b5f12db74f18a76c619f4c424cdd2939a56fd8b49d18e169c AS core
 WORKDIR /src
 ENV CGO_ENABLED=0 GOTOOLCHAIN=local GOOS=linux GOARCH=amd64
-COPY go.mod ./
+COPY go.mod go.sum ./
+RUN go mod download
 COPY cmd ./cmd
 COPY internal ./internal
 RUN go build -mod=readonly -trimpath -buildvcs=false -ldflags=-buildid= -o /result/nodeveyr ./cmd/nodeveyr
+RUN cp "$(go list -m -f '{{.Dir}}' github.com/ulikunitz/xz)/LICENSE" /result/xz-LICENSE
 
 FROM --platform=linux/amd64 node:24.24.0-bookworm-slim@sha256:987aaf3d2df4ec9686fff519d7a4f88b30843b1eed8576c14a045db49fcced96 AS build
 WORKDIR /src
@@ -18,7 +20,8 @@ COPY branding ./branding
 RUN npm ci --ignore-scripts --no-audit && npm run build
 COPY --from=core /result/nodeveyr /result/nodeveyr
 COPY --from=core /usr/local/go/LICENSE /result/go-LICENSE
-RUN node release/package.mjs /result/nodeveyr /payload /result/go-LICENSE
+COPY --from=core /result/xz-LICENSE /result/xz-LICENSE
+RUN node release/package.mjs /result/nodeveyr /payload /result/go-LICENSE /result/xz-LICENSE
 
 FROM scratch AS payload
 COPY --from=build /payload/ /

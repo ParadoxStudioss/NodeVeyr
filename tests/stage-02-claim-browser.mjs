@@ -171,6 +171,25 @@ try {
   expect(runtimeStatus.status()).toBe(200)
   expect(await runtimeStatus.json()).toEqual({ state: 'inactive' })
   console.log('Passed Chromium owner runtime status and refresh on the inactive game fixture.')
+  step = 'checking player roster selection and stale sessions'
+  await expect(anonymous.getByText('Live roster unavailable.')).toBeVisible()
+  let roster = { bridge: { state: 'ready' }, sessions: [
+    { id: 'boot.1.1', name: 'Zeta', source: 2, joinedMs: 12000 },
+    { id: 'boot.1.2', name: 'Alpha', source: 7, joinedMs: 45000 },
+  ] }
+  await anonymous.route('**/api/runtime/players', route => route.fulfill({ json: roster }))
+  const region = anonymous.getByRole('region', { name: 'Player roster' })
+  await region.getByLabel('Filter by name or source').fill('Alpha')
+  await region.getByRole('button', { name: 'Alpha · 7' }).click()
+  await expect(anonymous).toHaveURL(/[?&]playerSession=boot\.1\.2/)
+  await anonymous.reload()
+  const inspector = anonymous.getByRole('region', { name: 'Player inspector' })
+  await expect(inspector.getByRole('heading', { name: 'Alpha' })).toBeVisible()
+  await expect(inspector.getByText('Server source 7. Joined at 45 seconds of server uptime.')).toBeVisible()
+  roster = { bridge: { state: 'ready' }, sessions: [{ id: 'boot.1.3', name: 'Replacement', source: 7, joinedMs: 60000 }] }
+  await expect(inspector.getByText('This player session is no longer active.')).toBeVisible()
+  await expect(inspector.getByRole('heading', { name: 'Replacement' })).toHaveCount(0)
+  console.log('Passed Chromium roster filtering, URL restoration and source reuse isolation.')
   console.log('Passed Chromium owner claim, MFA, sign-out, recovery codes, masked license, and owner credential change.')
 } catch (error) {
   if (step === 'opening the loopback setup form') throw error

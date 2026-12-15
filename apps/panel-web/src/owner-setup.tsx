@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react'
 import wordmark from '../../../branding/logos/svg/nodeveyr-horizontal-dark.svg'
+import { RosterInspector } from './roster-inspector.tsx'
 
 type GamePhase = 'secret_staging' | 'allocation_readiness' | 'game_deferred'
 type Phase = 'loading' | 'owner_claim' | 'mfa_enrollment' | 'resume_required' | 'resume_mfa' | GamePhase | 'unavailable'
@@ -551,7 +552,7 @@ export function OwnerSetup({ children }: { children: ReactNode }) {
         <h1 id="setup-title">Setup unavailable</h1>
         <button type="button" className="secondary" onClick={() => { setPhase('loading'); retry(value => value + 1) }}>Try again</button>
       </> : <h1 id="setup-title" role="status">Loading setup…</h1>}
-      {isGamePhase(phase) && !changingOwner && <GameProcessStatus />}
+      {isGamePhase(phase) && !changingOwner && <><GameProcessStatus /><RosterInspector /></>}
       {isGamePhase(phase) && !changingOwner && <details>
         <summary>Recovery codes</summary>
         {recoveryCodes.length ? <>

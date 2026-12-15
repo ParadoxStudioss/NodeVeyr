@@ -219,6 +219,7 @@ func browserHandler(public string, panel *core.Panel, setupAuthority string, gam
 	if setupAuthority != "" {
 		registerSetupRoutes(mux, panel, setupAuthority)
 		mux.HandleFunc("GET /api/runtime/status", runtimeStatusHandler(panel, setupAuthority, game))
+		mux.HandleFunc("GET /api/runtime/players", runtimePlayersHandler(panel, setupAuthority, game))
 		mux.HandleFunc("GET /api/runtime/console", runtimeConsoleHandler(panel, setupAuthority, game))
 		mux.HandleFunc("POST /api/runtime/effect", runtimeEffectHandler(panel, setupAuthority, game))
 	}

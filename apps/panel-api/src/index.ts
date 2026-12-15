@@ -114,6 +114,10 @@ async function start() {
     const session = request.headers['x-nodeveyr-setup-session']
     return reply.code(typeof session === 'string' && appState.canReadRuntime(session, 'runtime.status.read') ? 204 : 403).send()
   })
+  panel.get('/operator/runtime-players', (request, reply) => {
+    const session = request.headers['x-nodeveyr-setup-session']
+    return reply.code(typeof session === 'string' && appState.canReadRuntime(session, 'runtime.players.read') ? 204 : 403).send()
+  })
   panel.get('/operator/runtime-console', (request, reply) => {
     const session = request.headers['x-nodeveyr-setup-session']
     return reply.code(typeof session === 'string' && appState.canReadRuntime(session, 'runtime.console.read') ? 204 : 403).send()

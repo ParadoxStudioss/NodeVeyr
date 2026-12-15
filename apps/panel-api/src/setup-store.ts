@@ -523,7 +523,7 @@ export class SetupStore {
     })
   }
 
-  canReadRuntime(token: string, action: 'runtime.status.read' | 'runtime.console.read') {
+  canReadRuntime(token: string, action: 'runtime.status.read' | 'runtime.console.read' | 'runtime.players.read') {
     const ownerId = this.setupSessionOwner(token, true)
     return ownerId !== null && this.decideOwner(ownerId, action).code === 'allowed'
   }

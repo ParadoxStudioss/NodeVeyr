@@ -10,7 +10,7 @@ import (
 )
 
 func TestBridgeNegotiationAndSnapshotFences(t *testing.T) {
-	b, err := newRuntimeBridge(8)
+	b, err := newRuntimeBridge(8, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

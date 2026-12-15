@@ -185,7 +185,11 @@ func (s *Supervisor) start(ctx context.Context, license []byte) error {
 	if err := installBridge(s.config.Directory); err != nil {
 		return fmt.Errorf("install private FXServer Bridge: %w", err)
 	}
-	bridge, err := newRuntimeBridge(s.config.MaxClients)
+	personKey, err := loadPersonKey(s.config.Directory)
+	if err != nil {
+		return errors.New("could not load the private FXServer player identity key")
+	}
+	bridge, err := newRuntimeBridge(s.config.MaxClients, personKey)
 	if err != nil {
 		return err
 	}

@@ -16,6 +16,7 @@ const policies = {
   'setup.defer': { resource: 'installation', staff: false, challenge: 'none' },
   'setup.license.write': { resource: 'game-license', staff: false, challenge: 'recent' },
   'runtime.status.read': { resource: 'installation', staff: false, challenge: 'none' },
+  'runtime.players.read': { resource: 'installation', staff: false, challenge: 'none' },
   'runtime.console.read': { resource: 'installation', staff: false, challenge: 'none' },
   'runtime.lifecycle.write': { resource: 'installation', staff: false, challenge: 'recent' },
   'runtime.console.write': { resource: 'installation', staff: false, challenge: 'recent' },

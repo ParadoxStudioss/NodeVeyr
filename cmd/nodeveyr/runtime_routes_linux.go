@@ -69,6 +69,32 @@ func runtimeConsoleHandler(panel *core.Panel, authority string, game *fxserver.S
 	}
 }
 
+func runtimePlayersHandler(panel *core.Panel, authority string, game *fxserver.Supervisor) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		session := setupSession(r)
+		if !runtimeOrigin(r, authority, false) || session == "" || r.URL.RawQuery != "" {
+			reply(w, 403, map[string]any{"code": "runtime_access_denied"})
+			return
+		}
+		allowed, err := panel.CanReadPlayerRoster(r.Context(), session)
+		if err != nil {
+			reply(w, 503, map[string]any{"code": "runtime_status_unavailable"})
+			return
+		}
+		if !allowed {
+			reply(w, 403, map[string]any{"code": "runtime_access_denied"})
+			return
+		}
+		if game == nil {
+			reply(w, 200, map[string]any{"bridge": fxserver.BridgeStatus{State: "offline"}, "sessions": nil})
+			return
+		}
+		w.Header().Set("Cache-Control", "no-store")
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(game.Roster())
+	}
+}
+
 func runtimeEffectHandler(panel *core.Panel, authority string, game *fxserver.Supervisor) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")

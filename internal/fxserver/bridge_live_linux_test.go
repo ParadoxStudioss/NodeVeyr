@@ -81,6 +81,9 @@ func TestLiveBridgeLifecycle(t *testing.T) {
 	first := wait("initial snapshot and heartbeat", func(s BridgeStatus) bool {
 		return s.State == "ready" && s.Sequence >= 2 && s.Players != nil && *s.Players == 0
 	})
+	if roster := game.Roster(); roster.Bridge.State != "ready" || roster.Sessions == nil || len(roster.Sessions) != 0 {
+		t.Fatal("empty live roster not distinguished from an unavailable roster")
+	}
 	command("stop")
 	wait("stopped Bridge with the vanilla server still ready", func(s BridgeStatus) bool {
 		return s.State == "stale" && s.Generation == first.Generation && s.Players == nil

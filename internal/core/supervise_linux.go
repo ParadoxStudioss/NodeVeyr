@@ -155,6 +155,14 @@ func (p *Panel) CanReadRuntime(ctx context.Context, session string, console bool
 	if console {
 		endpoint = "/operator/runtime-console"
 	}
+	return p.canReadRuntime(ctx, endpoint, session)
+}
+
+func (p *Panel) CanReadPlayerRoster(ctx context.Context, session string) (bool, error) {
+	return p.canReadRuntime(ctx, "/operator/runtime-players", session)
+}
+
+func (p *Panel) canReadRuntime(ctx context.Context, endpoint, session string) (bool, error) {
 	response, err := p.setupRequest(ctx, http.MethodGet, endpoint, session, "", nil)
 	if err != nil {
 		return false, err

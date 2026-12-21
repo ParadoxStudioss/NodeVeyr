@@ -173,6 +173,9 @@ try {
   console.log('Passed Chromium owner runtime status and refresh on the inactive game fixture.')
   step = 'checking player roster selection and stale sessions'
   await expect(anonymous.getByText('Live roster unavailable.')).toBeVisible()
+  // Force the polling fallback for this fixture; the separate Stage 4 stream test exercises WebSockets.
+  await anonymous.routeWebSocket('**/api/runtime/events', ws => ws.close())
+  await anonymous.reload()
   let roster = { bridge: { state: 'ready' }, sessions: [
     { id: 'boot.1.1', name: 'Zeta', source: 2, joinedMs: 12000 },
     { id: 'boot.1.2', name: 'Alpha', source: 7, joinedMs: 45000 },

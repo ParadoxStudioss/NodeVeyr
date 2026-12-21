@@ -1,9 +1,16 @@
+import { chmodSync, lstatSync, mkdirSync, readdirSync, unlinkSync } from 'node:fs'
+import { dirname, join, resolve } from 'node:path'
 import { createHash, randomBytes, randomUUID, timingSafeEqual, type KeyObject } from 'node:crypto'
 import { DatabaseSync } from 'node:sqlite'
 import {
   auditReceiptDigest, checkGuardAnchor, emptyGuardHead, guardHeadFormat, matchesGuardCheckpoint,
   readGuardHead, sealGuardAnchor, verifyGuardReceipts, type GuardCheckpoint,
 } from './guard-audit.ts'
+import { clusterStaffScope } from './cluster-scope.ts'
+import { GameAdmin } from './game-admin.ts'
+import { AlertBridge, alertMigration } from './alert-bridge.ts'
+import { Community, communityMigration } from './community.ts'
+import { Moderation, moderationMigration, DomainError, type Actor } from './moderation.ts'
 import { decideGuard, type GuardAction, type GuardChallenge, type GuardTarget, type StaffInviteReason } from './guard.ts'
 
 const claimLifetimeMs = 15 * 60 * 1000
@@ -18,12 +25,13 @@ export const privacyDomains = ['setup', 'credentials'] as const
 type PrivacyDomain = typeof privacyDomains[number]
 export type PrivacyRequest = { operation: 'export', domain: PrivacyDomain, after?: number } |
   { operation: 'delete' | 'retention', domain: PrivacyDomain } | { operation: 'hold', enabled: boolean }
-export const runtimeEffects = ['start', 'stop', 'restart', 'command', 'schedule', 'cancel', 'postpone'] as const
+export const runtimeEffects = ['start', 'stop', 'restart', 'command', 'schedule', 'cancel', 'postpone', 'player.kick', 'resource.start', 'resource.stop', 'resource.restart', 'resource.refresh', 'framework.duty', 'profile.capture', 'incident.ack', 'incident.bookmark', 'incident.export'] as const
 export interface RuntimeRequest {
   effect: typeof runtimeEffects[number]
   generation: number
   fingerprint: string
   operationId: string
+  reason?: string
 }
 const privacyRetentionMs = 30 * 24 * 60 * 60 * 1000
 const privacyPageSize = 100
@@ -204,20 +212,28 @@ const migrations = [{
     ) STRICT;
     INSERT INTO setup_privacy_policy VALUES (1, 0);
   `,
-}]
+}, { version: 13, sql: moderationMigration }, { version: 14, sql: communityMigration }, { version: 15, sql: alertMigration }]
 
 export class SetupStore {
   private readonly db: DatabaseSync
+  private readonly databasePath: string
   private readonly now: () => number
   private readonly instanceId: string
   private readonly auditKey: KeyObject | null
+  readonly moderation: Moderation
+  readonly community: Community
+  readonly gameAdmin: GameAdmin
 
   constructor(databasePath: string, now: () => number = Date.now, instanceId = 'local', auditKey: KeyObject | null = null,
-    journal: 'wal' | 'delete' = 'delete') {
+    journal: 'wal' | 'delete' = 'delete', clusterRoot?:string) {
+    this.databasePath = databasePath
     this.now = now
     this.instanceId = instanceId
     this.auditKey = auditKey
     this.db = new DatabaseSync(databasePath, { timeout: 500 })
+    this.moderation = new Moderation(this.db, now, clusterRoot?(id,perms,at)=>clusterStaffScope(clusterRoot,instanceId,id,perms,at):undefined)
+    this.community = new Community(this.db, this.moderation, now)
+    this.gameAdmin = new GameAdmin(token=>this.communityActor(token), session=>!!this.db.prepare('SELECT id FROM nv_session WHERE id=? AND ended IS NULL AND interrupted=0 AND generation>0 AND last_seen>=?').get(session,this.now()-15000), (token,input)=>this.moderationRequest(token,input), (token,input)=>this.communityRequest(token,input), (actor,kind,target,detail)=>{this.db.prepare('INSERT INTO nv_event(actor,kind,target,at,detail) VALUES(?,?,?,?,?)').run(actor,kind,target,this.now(),JSON.stringify(detail))}, now)
     try {
       const { journal_mode: activeJournal } = this.db.prepare(journal === 'wal' ? 'PRAGMA journal_mode = WAL' : 'PRAGMA journal_mode = DELETE').get() ?? {}
       if (databasePath !== ':memory:' && activeJournal !== journal) throw new Error('Unsupported app database journal mode')
@@ -523,26 +539,205 @@ export class SetupStore {
     })
   }
 
-  canReadRuntime(token: string, action: 'runtime.status.read' | 'runtime.console.read' | 'runtime.players.read') {
+  communityActor(token: string): Actor {
+    const ownerId = this.setupSessionOwner(token, true)
+    const session = this.db.prepare('SELECT step_up_at FROM setup_session WHERE singleton = 1').get()
+    const actor = ownerId ? { id: ownerId, owner: true, recent: this.recentStepUp(session?.step_up_at, this.now()) === 'recent', permissions: [], rank: 100 } : this.moderation.staffActor(token)
+    if (!actor) throw new DomainError('unauthorized'); return actor
+  }
+  communityTransaction<T>(fn:()=>T) { return this.transaction(fn) }
+  communityRequest(token:string, input:Record<string,unknown>,personKey?:Uint8Array) { return this.transaction(()=>{const a=this.communityActor(token);if(input.op==='pre_enroll'){if(!personKey||input.identityVerified!==true)throw new DomainError('verified_identity_required');const player=this.moderation.enrollKnown(a,personKey,input.license,input.name);return this.community.command(a,{op:'invite',player})}return this.community.command(a,input)}) }
+  communityPortal(token:string,input:Record<string,unknown>) {return this.transaction(()=>{const a=this.community.portalActor(token);if(!a)throw new DomainError('unauthorized');return this.community.portal(a,input)})}
+  communityAccept(invite:unknown){return this.transaction(()=>this.community.accept(invite))}
+  moderationRequest(token: string, input: Record<string, unknown>, personKey?: Uint8Array) {
+    if(input.op==='game_pair') return this.gameAdmin.issue(token,input.session)
+    const actorForRequest = (): Actor => {
+      const ownerId = this.setupSessionOwner(token, true)
+      const session = this.db.prepare('SELECT step_up_at FROM setup_session WHERE singleton = 1').get()
+      const actor: Actor | null = ownerId ? { id: ownerId, owner: true, recent: this.recentStepUp(session?.step_up_at, this.now()) === 'recent', permissions: [], rank: 100 } : this.moderation.staffActor(token)
+      if (!actor) throw new DomainError('unauthorized')
+      return actor
+    }
+    let backup: string | undefined
+    if (input.op === 'import_commit') {
+      const preview = this.transaction(() => this.moderation.importCommand(actorForRequest(), {...input, op:'import_preview'}, personKey)) as {digest?:string; conflictCount?:number}
+      if (!preview.digest || input.confirm !== preview.digest || input.acknowledge !== true) throw new DomainError('import_confirmation_required')
+      if (preview.conflictCount !== 0) throw new DomainError('import_conflicts')
+      if (!this.db.prepare('SELECT digest FROM nv_import WHERE digest=?').get(preview.digest)) {
+        if (this.databasePath === ':memory:') throw new DomainError('persistent_backup_required')
+        const dir=join(dirname(resolve(this.databasePath)), 'moderation-import-backups')
+        try {
+          try { mkdirSync(dir, {mode:0o700}) } catch (e) { if ((e as NodeJS.ErrnoException).code !== 'EEXIST') throw e }
+          const info=lstatSync(dir)
+          if (!info.isDirectory() || info.isSymbolicLink() || (info.mode & 0o077)!==0 || (process.getuid && info.uid!==process.getuid())) throw new Error('unsafe backup directory')
+          if (readdirSync(dir).length>=20) throw new Error('backup quota reached')
+          backup=join(dir, `${preview.digest}-${randomUUID()}.sqlite`)
+          this.db.prepare('VACUUM INTO ?').run(backup)
+          chmodSync(backup,0o600)
+        } catch { if(backup)try{unlinkSync(backup)}catch{}; throw new DomainError('import_backup_failed') }
+      }
+    }
+    try {
+      return this.transaction(() => {
+        const actor=actorForRequest()
+        if (input.op === 'import_preview' || input.op === 'import_commit' || input.op === 'import_revert') return this.moderation.importCommand(actor,input,personKey)
+        const result=this.moderation.command(actor,input)
+        if(input.op==='privacy_delete'&&result.status==='deleted'){this.community.erasePlayer(String(input.player));new AlertBridge(this.db,this.now).erasePlayer(String(input.player))}
+        return result
+      })
+    } catch (e) { if(backup)try{unlinkSync(backup)}catch{}; throw e }
+  }
+  moderationAccept(invite: unknown) { return this.transaction(() => this.moderation.accept(invite)) }
+  moderationObserve(input: Parameters<Moderation['observe']>[0]) { return this.transaction(() => { this.moderation.observe(input); this.community.observe(input); this.community.expire(); return {action:this.moderation.nextEffect(),notice:this.community.nextNotice()} }) }
+  moderationAdmission(person: string) { return this.transaction(() => this.moderation.admission(person)) }
+  moderationResult(id: unknown, accepted: boolean) { return this.transaction(() => this.moderation.result(id,accepted)) }
+
+  canReadRuntime(token: string, action: 'runtime.status.read' | 'runtime.console.read' | 'runtime.players.read' | 'runtime.operations.read' | 'world.map.read' | 'world.characters.read' | 'world.inventory.read' | 'world.economy.read' | 'world.network.read') {
     const ownerId = this.setupSessionOwner(token, true)
     return ownerId !== null && this.decideOwner(ownerId, action).code === 'allowed'
   }
 
+  admitUpdate(token: string, request: { action: string; fingerprint: string; operationId: string }) {
+    return this.transaction(() => {
+      const ownerId = this.setupSessionOwner(token, true)
+      if (!ownerId) return 'unauthorized'
+      const session = this.db.prepare('SELECT step_up_at FROM setup_session WHERE singleton = 1').get()
+      const decision = this.decideOwner(ownerId, 'updates.manage', this.recentStepUp(session?.step_up_at, this.now()))
+      if (decision.code !== 'allowed') return decision.code
+      return this.journalGuardOperation({ ownerId, action: 'updates.manage', revision: decision.policyRevision,
+        key: request.operationId, result: 'admitted', request: [request.action, request.fingerprint], ready: true,
+        rejectReplay: true, apply: () => {} })
+    })
+  }
+
+  admitVault(token: string, request: { action: string; fingerprint: string; operationId: string }) {
+    return this.transaction(() => {
+      const ownerId = this.setupSessionOwner(token, true)
+      if (!ownerId) return 'unauthorized'
+      const session = this.db.prepare('SELECT step_up_at FROM setup_session WHERE singleton = 1').get()
+      const decision = this.decideOwner(ownerId, 'vault.manage', this.recentStepUp(session?.step_up_at, this.now()))
+      if (decision.code !== 'allowed') return decision.code
+      return this.journalGuardOperation({ ownerId, action: 'vault.manage', revision: decision.policyRevision,
+        key: request.operationId, result: 'admitted', request: [request.action, request.fingerprint], ready: true,
+        rejectReplay: true, apply: () => {} })
+    })
+  }
+
+  vaultCommit(token:string) {
+    const ownerId=this.setupSessionOwner(token,true)
+    const session=this.db.prepare('SELECT step_up_at FROM setup_session WHERE singleton=1').get()
+    return !!ownerId&&this.decideOwner(ownerId,'vault.manage',this.recentStepUp(session?.step_up_at,this.now())).code==='allowed'
+  }
+  admitCluster(token: string, request: { action: string; fingerprint: string; operationId: string }) {
+    return this.transaction(() => {
+      const ownerId = this.setupSessionOwner(token, true)
+      if (!ownerId) return 'unauthorized'
+      const session = this.db.prepare('SELECT step_up_at FROM setup_session WHERE singleton = 1').get()
+      if (!['create','invite','join','revoke','leave','cancel-invites','reset-identity','queue','approve-command','cancel-command','policy','mapping','console-sharing','rollout','pause-rollout','hold-rollout','resume-rollout','rotate-key','batch','retry-batch','cancel-batch','grant','revoke-grant'].includes(request.action)) return 'denied'
+      const action = ['revoke','leave','cancel-invites','revoke-grant','cancel-command','pause-rollout','hold-rollout','cancel-batch'].includes(request.action) ? 'cluster.revoke' : 'cluster.manage'
+      const decision = this.decideOwner(ownerId, action, this.recentStepUp(session?.step_up_at, this.now()))
+      if (decision.code !== 'allowed') return decision.code
+      return this.journalGuardOperation({ ownerId, action, revision: decision.policyRevision,
+        key: request.operationId, result: 'admitted', request: [request.action, request.fingerprint], ready: true,
+        rejectReplay: true, apply: () => {} })
+    })
+  }
+  clusterCommit(token:string, emergency=false) {
+    const ownerId=this.setupSessionOwner(token,true)
+    const session=this.db.prepare('SELECT step_up_at FROM setup_session WHERE singleton=1').get()
+    return !!ownerId&&this.decideOwner(ownerId,emergency?'cluster.revoke':'cluster.manage',this.recentStepUp(session?.step_up_at,this.now())).code==='allowed'
+  }
+
+  admitConnect(token: string, request: { action: string; fingerprint: string; operationId: string }) {
+    return this.transaction(() => {
+      const ownerId = this.setupSessionOwner(token, true)
+      if (!ownerId) return 'unauthorized'
+      const session = this.db.prepare('SELECT step_up_at FROM setup_session WHERE singleton = 1').get()
+      if (!['issue','revoke','hook-enable','hook-disable','catalog','catalog-fetch','catalog-install','install','enable','disable','rollback','remove','run','provider-read','peer-read'].includes(request.action)) return 'denied'
+      const action = ['revoke','hook-disable','disable'].includes(request.action) ? 'connect.revoke' : 'connect.manage'
+      const decision = this.decideOwner(ownerId, action, this.recentStepUp(session?.step_up_at, this.now()))
+      if (decision.code !== 'allowed') return decision.code
+      return this.journalGuardOperation({ ownerId, action, revision: decision.policyRevision,
+        key: request.operationId, result: 'admitted', request: [request.action, request.fingerprint], ready: true,
+        rejectReplay: true, apply: () => {} })
+    })
+  }
+  connectCommit(token:string, emergency=false) {
+    const ownerId=this.setupSessionOwner(token,true)
+    const session=this.db.prepare('SELECT step_up_at FROM setup_session WHERE singleton=1').get()
+    return !!ownerId&&this.decideOwner(ownerId,emergency?'connect.revoke':'connect.manage',this.recentStepUp(session?.step_up_at,this.now())).code==='allowed'
+  }
+
+  admitIntelligence(token: string, request: { action: string; fingerprint: string; operationId: string }) {
+    return this.transaction(() => {
+      const ownerId = this.setupSessionOwner(token, true)
+      if (!ownerId) return 'unauthorized'
+      const session = this.db.prepare('SELECT step_up_at FROM setup_session WHERE singleton = 1').get()
+      if (!['thresholds','feedback','consent-ai','revoke-ai','analyze','workflow-save','workflow-revoke','pause','resume','run-approve'].includes(request.action)) return 'denied'
+      const action = ['revoke-ai','workflow-revoke','pause'].includes(request.action) ? 'intelligence.revoke' : 'intelligence.manage'
+      const decision = this.decideOwner(ownerId, action, this.recentStepUp(session?.step_up_at, this.now()))
+      if (decision.code !== 'allowed') return decision.code
+      return this.journalGuardOperation({ ownerId, action, revision: decision.policyRevision,
+        key: request.operationId, result: 'admitted', request: [request.action, request.fingerprint], ready: true,
+        rejectReplay: true, apply: () => {} })
+    })
+  }
+  intelligenceCommit(token:string, emergency=false) {
+    const ownerId=this.setupSessionOwner(token,true)
+    const session=this.db.prepare('SELECT step_up_at FROM setup_session WHERE singleton=1').get()
+    return !!ownerId&&this.decideOwner(ownerId,emergency?'intelligence.revoke':'intelligence.manage',this.recentStepUp(session?.step_up_at,this.now())).code==='allowed'
+  }
+
+  admitStudio(token: string, request: { action: string; fingerprint: string; operationId: string }) {
+    return this.transaction(() => {
+      const ownerId = this.setupSessionOwner(token, true)
+      if (!ownerId) return 'unauthorized'
+      const session = this.db.prepare('SELECT step_up_at FROM setup_session WHERE singleton = 1').get()
+      const decision = this.decideOwner(ownerId, 'studio.write', this.recentStepUp(session?.step_up_at, this.now()))
+      if (decision.code !== 'allowed') return decision.code
+      return this.journalGuardOperation({ ownerId, action: 'studio.write', revision: decision.policyRevision,
+        key: request.operationId, result: 'admitted', request: [request.action, request.fingerprint], ready: true,
+        rejectReplay: true, apply: () => {} })
+    })
+  }
+
+  studioCommit(token:string) {
+    const ownerId=this.setupSessionOwner(token,true)
+    const session=this.db.prepare('SELECT step_up_at FROM setup_session WHERE singleton=1').get()
+    return !!ownerId&&this.decideOwner(ownerId,'studio.write',this.recentStepUp(session?.step_up_at,this.now())).code==='allowed'
+  }
+  studioRead(token:string) {
+    const ownerId=this.setupSessionOwner(token,true)
+    return !!ownerId&&this.decideOwner(ownerId,'studio.read').code==='allowed'
+  }
+  observabilityCommit(token:string) {
+    const ownerId=this.setupSessionOwner(token,true)
+    const session=this.db.prepare('SELECT step_up_at FROM setup_session WHERE singleton=1').get()
+    return !!ownerId&&this.decideOwner(ownerId,'observability.manage',this.recentStepUp(session?.step_up_at,this.now())).code==='allowed'
+  }
+  worldCommit(token:string) {
+    const ownerId=this.setupSessionOwner(token,true)
+    const session=this.db.prepare('SELECT step_up_at FROM setup_session WHERE singleton=1').get()
+    return !!ownerId&&this.decideOwner(ownerId,'world.duty.write',this.recentStepUp(session?.step_up_at,this.now())).code==='allowed'
+  }
+  alertsAdmin(token:string,input:Record<string,unknown>) {return this.transaction(()=>new AlertBridge(this.db,this.now).admin(this.communityActor(token),input))}
+  alertsIntake(input:Record<string,unknown>) {return this.transaction(()=>new AlertBridge(this.db,this.now).intake(input))}
   admitRuntimeEffect(token: string, request: RuntimeRequest) {
     return this.transaction(() => {
       const ownerId = this.setupSessionOwner(token, true)
       if (!ownerId) return 'unauthorized'
-      const action = request.effect === 'command' ? 'runtime.console.write' : 'runtime.lifecycle.write'
+      const action = request.effect === 'incident.export' ? 'observability.export' : request.effect.startsWith('incident.') || request.effect === 'profile.capture' ? 'observability.manage' : request.effect === 'framework.duty' ? 'world.duty.write' : request.effect === 'command' ? 'runtime.console.write' : request.effect === 'player.kick' ? 'runtime.players.write' : request.effect.startsWith('resource.') ? 'runtime.resources.write' : 'runtime.lifecycle.write'
       const session = this.db.prepare('SELECT step_up_at FROM setup_session WHERE singleton = 1').get()
       const challenge = this.recentStepUp(session?.step_up_at, this.now())
       const decision = this.decideOwner(ownerId, action, challenge)
       if (decision.code !== 'allowed') return decision.code
       // The confirmed audit receipt records the admission, not the external effect.
+      if(request.effect==='framework.duty'&&(typeof request.reason!=='string'||!request.reason.trim()||request.reason.length>240||/[\p{Cc}\p{Cf}]/u.test(request.reason)))return 'reason_required'
       const admitted = `admitted:${request.effect}` as const
       const result = this.journalGuardOperation({
         ownerId, action, revision: decision.policyRevision, key: request.operationId,
         result: admitted, request: [request.effect, String(request.generation), request.fingerprint],
-        ready: true, rejectReplay: true, apply: () => {},
+        ready: true, rejectReplay: true, apply: () => {if(request.effect==='framework.duty')this.db.prepare('INSERT INTO nv_world_action VALUES(?,?,?,?)').run(request.operationId,ownerId,request.reason!,this.now())},
       })
       return result === admitted ? 'admitted' : result
     })

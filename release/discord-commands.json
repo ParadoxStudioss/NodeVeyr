@@ -1,0 +1,5 @@
+[
+  {"name":"nv-case","description":"Preview claiming an authorized local case","type":1,"options":[{"name":"case","description":"NodeVeyr case UUID","type":3,"required":true}]},
+  {"name":"nv-moderate","description":"Preview a case-linked 60-minute ban proposal","type":1,"options":[{"name":"case","description":"NodeVeyr case UUID","type":3,"required":true},{"name":"reason","description":"Moderation reason","type":3,"required":true,"max_length":240}]},
+  {"name":"nv-confirm","description":"Confirm a previously previewed action","type":1,"options":[{"name":"confirmation","description":"Single-use confirmation UUID","type":3,"required":true}]}
+]

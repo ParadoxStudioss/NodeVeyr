@@ -18,7 +18,7 @@ import (
 	"time"
 )
 
-type Panel struct {
+type panelProcess struct {
 	cmd       *exec.Cmd
 	socket    string
 	token     string
@@ -27,9 +27,11 @@ type Panel struct {
 	transport *http.Transport
 }
 
-func StartPanel(dataRoot, instanceID, entry, appKeyPath string, log io.Writer) (*Panel, error) {
+func startPanelProcess(dataRoot, instanceID, entry, appKeyPath string, log io.Writer) (*panelProcess, error) {
 	key := make([]byte, 32)
-	rand.Read(key)
+	if _, err := rand.Read(key); err != nil {
+		return nil, err
+	}
 	socket := filepath.Join(dataRoot, "run", hex.EncodeToString(key[:8])+".sock")
 	if len(socket) > 107 {
 		return nil, errors.New("data path is too long for the Panel socket")
@@ -41,7 +43,7 @@ func StartPanel(dataRoot, instanceID, entry, appKeyPath string, log io.Writer) (
 		MaxIdleConnsPerHost: 2,
 		IdleConnTimeout:     5 * time.Second,
 	}
-	p := &Panel{
+	p := &panelProcess{
 		socket: socket, token: hex.EncodeToString(key), exited: make(chan struct{}),
 		client: &http.Client{Transport: transport, Timeout: time.Second}, transport: transport,
 	}
@@ -69,7 +71,7 @@ func StartPanel(dataRoot, instanceID, entry, appKeyPath string, log io.Writer) (
 	return p, nil
 }
 
-func (p *Panel) Ready(ctx context.Context) (PanelReady, error) {
+func (p *panelProcess) Ready(ctx context.Context) (PanelReady, error) {
 	response, err := p.request(ctx, http.MethodGet, "/ready", nil)
 	if err != nil {
 		return PanelReady{}, err
@@ -81,21 +83,27 @@ func (p *Panel) Ready(ctx context.Context) (PanelReady, error) {
 	return DecodePanelReady(response.Body)
 }
 
-func (p *Panel) SetupPhase(ctx context.Context, session string) (*http.Response, error) {
+func (p *panelProcess) SetupPhase(ctx context.Context, session string) (*http.Response, error) {
 	return p.setupRequest(ctx, http.MethodGet, "/setup", session, "", nil)
 }
 
-func (p *Panel) SubmitSetup(ctx context.Context, path, session, idempotencyKey string, body io.Reader) (*http.Response, error) {
+func (p *panelProcess) SubmitSetup(ctx context.Context, path, session, idempotencyKey string, body io.Reader) (*http.Response, error) {
 	return p.setupRequest(ctx, http.MethodPost, path, session, idempotencyKey, body)
 }
 
-func (p *Panel) StaffEvents(w http.ResponseWriter, r *http.Request, session string) {
+func (p *panelProcess) StaffEvents(w http.ResponseWriter, r *http.Request, session string) {
+	p.events(w, r, session, "/setup/staff/events")
+}
+func (p *panelProcess) RuntimeEvents(w http.ResponseWriter, r *http.Request, session string) {
+	p.events(w, r, session, "/runtime/events")
+}
+func (p *panelProcess) events(w http.ResponseWriter, r *http.Request, session, path string) {
 	proxy := &httputil.ReverseProxy{
 		Transport: p.transport,
 		Rewrite: func(req *httputil.ProxyRequest) {
 			req.Out.URL.Scheme = "http"
 			req.Out.URL.Host = "panel.local"
-			req.Out.URL.Path = "/setup/staff/events"
+			req.Out.URL.Path = path
 			req.Out.URL.RawPath = ""
 			req.Out.Host = "panel.local"
 			req.Out.Header = http.Header{
@@ -111,7 +119,7 @@ func (p *Panel) StaffEvents(w http.ResponseWriter, r *http.Request, session stri
 	proxy.ServeHTTP(w, r)
 }
 
-func (p *Panel) setupRequest(ctx context.Context, method, path, session, idempotencyKey string, body io.Reader) (*http.Response, error) {
+func (p *panelProcess) setupRequest(ctx context.Context, method, path, session, idempotencyKey string, body io.Reader) (*http.Response, error) {
 	request, err := p.newRequest(ctx, method, path, body)
 	if err != nil {
 		return nil, err
@@ -122,18 +130,24 @@ func (p *Panel) setupRequest(ctx context.Context, method, path, session, idempot
 	if idempotencyKey != "" {
 		request.Header.Set("Idempotency-Key", idempotencyKey)
 	}
+	// Only the explicit OAuth portal path may need bounded upstream HTTP calls.
+	if path == "/community/portal" {
+		client := *p.client
+		client.Timeout = 9 * time.Second
+		return client.Do(request)
+	}
 	return p.client.Do(request)
 }
 
-func (p *Panel) IssueClaim(ctx context.Context) (*http.Response, error) {
+func (p *panelProcess) IssueClaim(ctx context.Context) (*http.Response, error) {
 	return p.request(ctx, http.MethodPost, "/operator/setup-claim", nil)
 }
 
-func (p *Panel) RecoverOwner(ctx context.Context) (*http.Response, error) {
+func (p *panelProcess) RecoverOwner(ctx context.Context) (*http.Response, error) {
 	return p.request(ctx, http.MethodPost, "/operator/setup-recover-owner", nil)
 }
 
-func (p *Panel) GameLicense(ctx context.Context) ([]byte, error) {
+func (p *panelProcess) GameLicense(ctx context.Context) ([]byte, error) {
 	response, err := p.request(ctx, http.MethodGet, "/operator/game-license", nil)
 	if err != nil {
 		return nil, err
@@ -150,7 +164,7 @@ func (p *Panel) GameLicense(ctx context.Context) ([]byte, error) {
 	return license, nil
 }
 
-func (p *Panel) CanReadRuntime(ctx context.Context, session string, console bool) (bool, error) {
+func (p *panelProcess) CanReadRuntime(ctx context.Context, session string, console bool) (bool, error) {
 	endpoint := "/operator/runtime-status"
 	if console {
 		endpoint = "/operator/runtime-console"
@@ -158,11 +172,15 @@ func (p *Panel) CanReadRuntime(ctx context.Context, session string, console bool
 	return p.canReadRuntime(ctx, endpoint, session)
 }
 
-func (p *Panel) CanReadPlayerRoster(ctx context.Context, session string) (bool, error) {
+func (p *panelProcess) CanReadPlayerRoster(ctx context.Context, session string) (bool, error) {
 	return p.canReadRuntime(ctx, "/operator/runtime-players", session)
 }
 
-func (p *Panel) canReadRuntime(ctx context.Context, endpoint, session string) (bool, error) {
+func (p *panelProcess) CanReadOperations(ctx context.Context, session string) (bool, error) {
+	return p.canReadRuntime(ctx, "/operator/runtime-operations", session)
+}
+
+func (p *panelProcess) canReadRuntime(ctx context.Context, endpoint, session string) (bool, error) {
 	response, err := p.setupRequest(ctx, http.MethodGet, endpoint, session, "", nil)
 	if err != nil {
 		return false, err
@@ -177,8 +195,11 @@ func (p *Panel) canReadRuntime(ctx context.Context, endpoint, session string) (b
 	return true, nil
 }
 
-func (p *Panel) AdmitRuntimeEffect(ctx context.Context, session string, body io.Reader) (int, string, error) {
-	response, err := p.setupRequest(ctx, http.MethodPost, "/operator/runtime-admit", session, "", body)
+func (p *panelProcess) AdmitRuntimeEffect(ctx context.Context, session string, body io.Reader) (int, string, error) {
+	return p.admit(ctx, session, "/operator/runtime-admit", body)
+}
+func (p *panelProcess) admit(ctx context.Context, session, path string, body io.Reader) (int, string, error) {
+	response, err := p.setupRequest(ctx, http.MethodPost, path, session, "", body)
 	if err != nil {
 		return 0, "", err
 	}
@@ -195,7 +216,7 @@ func (p *Panel) AdmitRuntimeEffect(ctx context.Context, session string, body io.
 	return response.StatusCode, denied.Code, nil
 }
 
-func (p *Panel) request(ctx context.Context, method, path string, body io.Reader) (*http.Response, error) {
+func (p *panelProcess) request(ctx context.Context, method, path string, body io.Reader) (*http.Response, error) {
 	request, err := p.newRequest(ctx, method, path, body)
 	if err != nil {
 		return nil, err
@@ -203,7 +224,7 @@ func (p *Panel) request(ctx context.Context, method, path string, body io.Reader
 	return p.client.Do(request)
 }
 
-func (p *Panel) newRequest(ctx context.Context, method, path string, body io.Reader) (*http.Request, error) {
+func (p *panelProcess) newRequest(ctx context.Context, method, path string, body io.Reader) (*http.Request, error) {
 	request, err := http.NewRequestWithContext(ctx, method, "http://panel.local"+path, body)
 	if err != nil {
 		return nil, err
@@ -215,7 +236,7 @@ func (p *Panel) newRequest(ctx context.Context, method, path string, body io.Rea
 	return request, nil
 }
 
-func (p *Panel) Close() {
+func (p *panelProcess) Close() {
 	p.transport.CloseIdleConnections()
 	defer os.Remove(p.socket)
 	_ = p.cmd.Process.Signal(syscall.SIGTERM)

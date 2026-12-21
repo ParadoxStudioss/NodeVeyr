@@ -20,10 +20,11 @@ var (
 )
 
 type ConsoleLine struct {
-	Cursor uint64    `json:"cursor"`
-	Time   time.Time `json:"time"`
-	Stream string    `json:"stream"`
-	Text   string    `json:"text"`
+	Cursor     uint64    `json:"cursor"`
+	Generation uint64    `json:"generation,omitempty"`
+	Time       time.Time `json:"time"`
+	Stream     string    `json:"stream"`
+	Text       string    `json:"text"`
 }
 
 type ConsolePage struct {

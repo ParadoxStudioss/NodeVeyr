@@ -8,8 +8,8 @@ function check(directory) {
     if (entry.isDirectory() && !['dist', 'node_modules'].includes(entry.name)) check(path)
     if (!entry.isFile() || entry.name === 'check-source.mjs') continue
     if (/^(?:\.env(?:\..*)?|.*\.(?:pem|key|sqlite))$/i.test(entry.name)) throw new Error('Protected source filename: ' + path)
-    if (!/\.(?:mjs|ts|tsx|go|sh|json|yaml|yml|html|css)$/.test(path)) continue
+    if (!/\.(?:mjs|cjs|js|lua|ts|tsx|go|sh|json|yaml|yml|html|css)$/.test(path)) continue
     if (blocked.some(pattern => pattern.test(readFileSync(path, 'utf8')))) throw new Error('Possible credential in ' + path)
   }
 }
-for (const directory of ['.github', 'apps', 'cmd', 'docs', 'images', 'internal', 'packages', 'release', 'tests']) check(directory)
+for (const directory of ['.github', 'apps', 'cmd', 'docs', 'game', 'images', 'installer', 'internal', 'packages', 'release', 'tests']) check(directory)

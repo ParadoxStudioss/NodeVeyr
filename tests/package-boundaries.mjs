@@ -26,6 +26,7 @@ try {
   assert.equal(invoke('release/check-pins.mjs').status, 0)
 
   await cp(join(payload, 'tree'), join(work, 'payload/tree'), { recursive: true })
+  for (const name of ['SHA256SUMS', 'nodeveyr-linux-amd64.tar']) await cp(join(payload, name), join(work, 'payload', name))
   await cp(join(payload, 'tree/public'), join(work, 'apps/panel-web/dist'), { recursive: true })
   const checker = resolve('release/package.mjs')
   const args = ['payload/tree/nodeveyr', 'payload', 'unused', '--verify-only']

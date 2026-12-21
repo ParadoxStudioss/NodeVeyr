@@ -1,4 +1,7 @@
+import { DiscordConnect } from './discord-connect.ts'
 import { createHmac, timingSafeEqual } from 'node:crypto'
+import { join } from 'node:path'
+import { DomainError } from './moderation.ts'
 import { chmod } from 'node:fs/promises'
 import { DatabaseSync } from 'node:sqlite'
 import Fastify from 'fastify'
@@ -11,6 +14,7 @@ import { openCredential, readCredentialKey, sealCredential } from './credential-
 import { privacyDomains, recoveryCodePattern, runtimeEffects, type PrivacyRequest, type RuntimeRequest } from './setup-store.ts'
 import { guardHeadFormat, type GuardCheckpoint } from './guard-audit.ts'
 import { attachStaffEvents } from './staff-events.ts'
+import { attachRuntimeEvents } from './runtime-events.ts'
 import { staffInviteReasons, type StaffInviteReason } from './guard.ts'
 
 interface Credentials {
@@ -89,9 +93,79 @@ async function start() {
   const key = keyPath ? readCredentialKey(keyPath) : null
   const appState = openAppState(dataRoot, instanceId, key)
   const closeStaffEvents = attachStaffEvents(panel.server, authorizedPanel, appState)
+  const closeRuntimeEvents = attachRuntimeEvents(panel.server, authorizedPanel, appState, dataRoot)
+  const discord = new DiscordConnect(appState.community,key,fn=>appState.communityTransaction(fn))
+  let discordJob:Promise<void>|undefined
+  const discordTimer=setInterval(()=>{if(!discordJob)discordJob=(async()=>{for(let i=0;i<4;i++)await discord.syncOne();await discord.deliverOne()})().catch(()=>{}).finally(()=>{discordJob=undefined})},5000)
+  discordTimer.unref()
+  const communityError=(error:unknown,reply:import('fastify').FastifyReply)=>{
+    const code=error instanceof DomainError?error.code:'community_unavailable'
+    return reply.code(code==='invalid_interaction_signature'?401: ['unauthorized','forbidden','step_up_required','invalid_invite'].includes(code)?403:code==='community_unavailable'?503:409).send({code})
+  }
+  for(const path of ['/community/command','/community/portal','/community/accept','/community/public','/community/interaction'] as const) {
+    panel.post<{Body:Record<string,unknown>}>(path,{bodyLimit:262144,schema:{body:{type:'object'}}},async(request,reply)=>{
+      const session=request.headers['x-nodeveyr-setup-session'];const t=typeof session==='string'?session:'';const b=request.body
+      try {
+        if(path==='/community/public')return appState.community.publicFeed()
+        if(path==='/community/interaction')return appState.communityTransaction(()=>discord.interaction(b))
+        if(path==='/community/accept'){const result=appState.communityAccept(b.invite);return reply.header('X-NodeVeyr-Setup-Session',result.session).code(201).send({status:'accepted'})}
+        if(path==='/community/portal'){
+          const actor=appState.community.portalActor(t);if(!actor)throw new DomainError('unauthorized')
+          if(b.op==='discord_identity')return discord.identity(actor)
+          if(b.op==='discord_unlink')return appState.communityTransaction(()=>discord.unlink(actor))
+          if(b.op==='discord_begin')return appState.communityTransaction(()=>discord.begin(actor))
+          if(b.op==='discord_complete')return await discord.complete(actor,b,()=>appState.community.portalActor(t)?.id===actor.id)
+          return appState.communityPortal(t,b)
+        }
+        if(typeof b.op==='string'&&b.op.startsWith('discord_'))return appState.communityTransaction(()=>discord.admin(appState.communityActor(t),b))
+        if(b.op==='pre_enroll'){const personKey=readCredentialKey(join(dataRoot,'server-data','.nodeveyr-player-key')).export() as Buffer;try{return appState.communityRequest(t,b,personKey)}finally{personKey.fill(0)}}
+        return appState.communityRequest(t,b)
+      }catch(error){return communityError(error,reply)}
+    })
+  }
+  panel.post<{Body:Record<string,unknown>}>('/alerts/admin',{bodyLimit:8192,schema:{body:{type:'object'}}},(request,reply)=>{
+    const token=request.headers['x-nodeveyr-setup-session'];try{return appState.alertsAdmin(typeof token==='string'?token:'',request.body)}catch(error){return communityError(error,reply)}
+  })
+  panel.post<{Body:Record<string,unknown>}>('/operator/alerts/intake',{bodyLimit:16384,schema:{body:{type:'object'}}},(request,reply)=>{
+    try{return appState.alertsIntake(request.body)}catch(error){if(error instanceof DomainError&&error.code==='invalid_alert_signature')return reply.code(401).send({code:error.code});return communityError(error,reply)}
+  })
+  panel.get('/operator/studio-read',(request,reply)=>{const token=request.headers['x-nodeveyr-setup-session'];return reply.code(typeof token==='string'&&appState.studioRead(token)?204:403).send()})
+  panel.get('/operator/studio-commit',(request,reply)=>{const token=request.headers['x-nodeveyr-setup-session'];return reply.code(typeof token==='string'&&appState.studioCommit(token)?204:403).send()})
+  panel.get('/operator/vault-commit',(request,reply)=>{const token=request.headers['x-nodeveyr-setup-session'];return reply.code(typeof token==='string'&&appState.vaultCommit(token)?204:403).send()})
+  panel.get('/operator/observability-commit',(request,reply)=>{const token=request.headers['x-nodeveyr-setup-session'];return reply.code(typeof token==='string'&&appState.observabilityCommit(token)?204:403).send()})
+  panel.get('/operator/world-commit',(request,reply)=>{const token=request.headers['x-nodeveyr-setup-session'];return reply.code(typeof token==='string'&&appState.worldCommit(token)?204:403).send()})
   const ownerClaim = new OwnerClaim(appState)
   const enrollment = key ? new OwnerEnrollment(appState, key) : null
   // This route is confined to the bearer-authenticated Core socket. No browser route forwards to it.
+  // Private Core calls use the process bearer; no public proxy exposes these paths.
+  panel.post<{Body:Record<string,unknown>}>('/operator/moderation/game-admin',{bodyLimit:8192,schema:{body:{type:'object'}}},(request,reply)=>{
+    try{return appState.gameAdmin.dispatch(request.body)}catch(error){return communityError(error,reply)}
+  })
+  panel.post('/operator/moderation/observe', { bodyLimit: 8 * 1024 * 1024 }, (request, reply) => {
+    try { return appState.moderationObserve(request.body as Parameters<typeof appState.moderationObserve>[0]) }
+    catch { return reply.code(503).send({code:'moderation_unavailable'}) }
+  })
+  panel.post<{Body:{id:string;accepted:boolean}}>('/operator/moderation/notice-result',{schema:{body:{type:'object',additionalProperties:false,required:['id','accepted'],properties:{id:{type:'string',maxLength:36},accepted:{type:'boolean'}}}}},(request,reply)=>{try{appState.communityTransaction(()=>appState.community.noticeResult(request.body.id,request.body.accepted));return {status:'recorded'}}catch{return reply.code(503).send({code:'community_unavailable'})}})
+  panel.post<{Body:{person:string}}>('/operator/moderation/admission', {schema:{body:{type:'object',additionalProperties:false,required:['person'],properties:{person:{type:'string',pattern:'^[A-Za-z0-9_-]{43}$'}}}}},(request,reply)=>{
+    try { return appState.moderationAdmission(request.body.person) } catch { return reply.code(503).send({code:'moderation_unavailable'}) }
+  })
+  panel.post<{Body:{id:string}}>('/operator/moderation/authorize',{schema:{body:{type:'object',additionalProperties:false,required:['id'],properties:{id:{type:'string',maxLength:36}}}}},(request,reply)=>{
+    try {return {allow:appState.moderation.effectAuthorized(request.body.id)}}catch{return reply.code(503).send({code:'moderation_unavailable'})}
+  })
+  panel.post<{Body:{id:string;accepted:boolean}}>('/operator/moderation/result',{schema:{body:{type:'object',additionalProperties:false,required:['id','accepted'],properties:{id:{type:'string',maxLength:36},accepted:{type:'boolean'}}}}},(request,reply)=>{
+    try { appState.moderationResult(request.body.id,request.body.accepted);return {status:'recorded'} }catch{return reply.code(503).send({code:'moderation_unavailable'})}
+  })
+  panel.post<{Body:{invite:string}}>('/moderation/accept',{schema:{body:{type:'object',additionalProperties:false,required:['invite'],properties:{invite:{type:'string',pattern:'^[a-f0-9]{64}$'}}}}},(request,reply)=>{
+    try { const result=appState.moderationAccept(request.body.invite);return reply.header('X-NodeVeyr-Setup-Session',result.session).code(201).send({status:'accepted'}) }catch{return reply.code(403).send({code:'invalid_invite'})}
+  })
+  panel.post<{Body:Record<string,unknown>}>('/moderation/command',{bodyLimit: 1024*1024,schema:{body:{type:'object',required:['op'],properties:{op:{type:'string',maxLength:40}}}}},(request,reply)=>{
+    const session=request.headers['x-nodeveyr-setup-session'];if(typeof session!=='string')return reply.code(403).send({code:'unauthorized'})
+    let personKey:Buffer|undefined
+    try {
+      if(request.body.op==='import_preview'||request.body.op==='import_commit') {try { personKey=readCredentialKey(join(dataRoot,'server-data','.nodeveyr-player-key')).export() as Buffer }catch{return reply.code(409).send({code:'identity_key_unavailable'})}}
+      return appState.moderationRequest(session,request.body,personKey)
+    } catch(error) { if(error instanceof DomainError) return reply.code(error.code==='unauthorized'||error.code==='forbidden'||error.code==='step_up_required'?403:409).send({code:error.code});return reply.code(503).send({code:'moderation_unavailable'}) }finally{personKey?.fill(0)}
+  })
   panel.get('/operator/game-license', (_request, reply) => {
     const staged = appState.readStagedLicense()
     if (!key || !staged) return reply.code(409).send({ code: 'game_license_required' })
@@ -118,14 +192,103 @@ async function start() {
     const session = request.headers['x-nodeveyr-setup-session']
     return reply.code(typeof session === 'string' && appState.canReadRuntime(session, 'runtime.players.read') ? 204 : 403).send()
   })
+  for (const view of ['map','characters','inventory','economy','network'] as const) {
+    panel.get('/operator/world-'+view, (request,reply)=>{
+      const token=request.headers['x-nodeveyr-setup-session']
+      return reply.code(typeof token==='string' && appState.canReadRuntime(token,`world.${view}.read`)?204:403).send()
+    })
+  }
+  panel.get('/operator/runtime-operations', (request, reply) => {
+    const session = request.headers['x-nodeveyr-setup-session']
+    return reply.code(typeof session === 'string' && appState.canReadRuntime(session, 'runtime.operations.read') ? 204 : 403).send()
+  })
   panel.get('/operator/runtime-console', (request, reply) => {
     const session = request.headers['x-nodeveyr-setup-session']
     return reply.code(typeof session === 'string' && appState.canReadRuntime(session, 'runtime.console.read') ? 204 : 403).send()
+  })
+  panel.post<{ Body: { action: string; fingerprint: string; operationId: string } }>('/operator/update-admit', {
+    schema: { body: { type: 'object', additionalProperties: false, required: ['action', 'fingerprint', 'operationId'], properties: {
+      action: { type: 'string', enum: ['configure','check','approve','postpone'] },
+      fingerprint: { type: 'string', pattern: '^[0-9a-f]{64}$' },
+      operationId: { type: 'string', pattern: '^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$' },
+    } } },
+  }, (request, reply) => {
+    const session = request.headers['x-nodeveyr-setup-session']
+    const result = typeof session === 'string' ? appState.admitUpdate(session, request.body) : 'unauthorized'
+    if (result === 'admitted') return reply.code(204).send()
+    return reply.code(result === 'operation_conflict' ? 409 : 403).send({ code: result === 'step_up_required' ? result : 'update_access_denied' })
+  })
+  panel.post<{ Body: { action: string; fingerprint: string; operationId: string } }>('/operator/vault-admit', {
+    schema: { body: { type: 'object', additionalProperties: false, required: ['action', 'fingerprint', 'operationId'], properties: {
+      action: { type: 'string', enum: ['configure','create','verify','hold','release','cancel','purge','preview','untrash'] },
+      fingerprint: { type: 'string', pattern: '^[0-9a-f]{64}$' },
+      operationId: { type: 'string', pattern: '^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$' },
+    } } },
+  }, (request, reply) => {
+    const session = request.headers['x-nodeveyr-setup-session']
+    const result = typeof session === 'string' ? appState.admitVault(session, request.body) : 'unauthorized'
+    if (result === 'admitted') return reply.code(204).send()
+    return reply.code(result === 'operation_conflict' ? 409 : 403).send({ code: result === 'step_up_required' ? result : 'vault_access_denied' })
+  })
+  panel.get('/operator/cluster-commit',(request,reply)=>{const token=request.headers['x-nodeveyr-setup-session'];return reply.code(typeof token==='string'&&appState.clusterCommit(token)?204:403).send()})
+  panel.get('/operator/cluster-emergency',(request,reply)=>{const token=request.headers['x-nodeveyr-setup-session'];return reply.code(typeof token==='string'&&appState.clusterCommit(token,true)?204:403).send()})
+  panel.post<{ Body: { action: string; fingerprint: string; operationId: string } }>('/operator/cluster-admit', {
+    schema: { body: { type: 'object', additionalProperties: false, required: ['action', 'fingerprint', 'operationId'], properties: {
+      action: { type: 'string', enum: ['create','invite','join','revoke','leave','cancel-invites','reset-identity','queue','approve-command','cancel-command','policy','mapping','console-sharing','rollout','pause-rollout','hold-rollout','resume-rollout','rotate-key','batch','retry-batch','cancel-batch','grant','revoke-grant'] },
+      fingerprint: { type: 'string', pattern: '^[0-9a-f]{64}$' },
+      operationId: { type: 'string', pattern: '^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$' },
+    } } },
+  }, (request, reply) => {
+    const session = request.headers['x-nodeveyr-setup-session']
+    const result = typeof session === 'string' ? appState.admitCluster(session, request.body) : 'unauthorized'
+    if (result === 'admitted') return reply.code(204).send()
+    return reply.code(result === 'operation_conflict' ? 409 : 403).send({ code: result === 'step_up_required' ? result : 'cluster_access_denied' })
+  })
+  panel.get('/operator/connect-commit',(request,reply)=>{const token=request.headers['x-nodeveyr-setup-session'];return reply.code(typeof token==='string'&&appState.connectCommit(token)?204:403).send()})
+  panel.get('/operator/connect-emergency',(request,reply)=>{const token=request.headers['x-nodeveyr-setup-session'];return reply.code(typeof token==='string'&&appState.connectCommit(token,true)?204:403).send()})
+  panel.post<{ Body: { action: string; fingerprint: string; operationId: string } }>('/operator/connect-admit', {
+    schema: { body: { type: 'object', additionalProperties: false, required: ['action', 'fingerprint', 'operationId'], properties: {
+      action: { type: 'string', enum: ['issue','revoke','hook-enable','hook-disable','catalog','catalog-fetch','catalog-install','install','enable','disable','rollback','remove','run','provider-read','peer-read'] },
+      fingerprint: { type: 'string', pattern: '^[0-9a-f]{64}$' },
+      operationId: { type: 'string', pattern: '^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$' },
+    } } },
+  }, (request, reply) => {
+    const session = request.headers['x-nodeveyr-setup-session']
+    const result = typeof session === 'string' ? appState.admitConnect(session, request.body) : 'unauthorized'
+    if (result === 'admitted') return reply.code(204).send()
+    return reply.code(result === 'operation_conflict' ? 409 : 403).send({ code: result === 'step_up_required' ? result : 'connect_access_denied' })
+  })
+  panel.get('/operator/intelligence-commit',(request,reply)=>{const token=request.headers['x-nodeveyr-setup-session'];return reply.code(typeof token==='string'&&appState.intelligenceCommit(token)?204:403).send()})
+  panel.get('/operator/intelligence-emergency',(request,reply)=>{const token=request.headers['x-nodeveyr-setup-session'];return reply.code(typeof token==='string'&&appState.intelligenceCommit(token,true)?204:403).send()})
+  panel.post<{ Body: { action: string; fingerprint: string; operationId: string } }>('/operator/intelligence-admit', {
+    schema: { body: { type: 'object', additionalProperties: false, required: ['action', 'fingerprint', 'operationId'], properties: {
+      action: { type: 'string', enum: ['thresholds','feedback','consent-ai','revoke-ai','analyze','workflow-save','workflow-revoke','pause','resume','run-approve'] },
+      fingerprint: { type: 'string', pattern: '^[0-9a-f]{64}$' },
+      operationId: { type: 'string', pattern: '^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$' },
+    } } },
+  }, (request, reply) => {
+    const session = request.headers['x-nodeveyr-setup-session']
+    const result = typeof session === 'string' ? appState.admitIntelligence(session, request.body) : 'unauthorized'
+    if (result === 'admitted') return reply.code(204).send()
+    return reply.code(result === 'operation_conflict' ? 409 : 403).send({ code: result === 'step_up_required' ? result : 'intelligence_access_denied' })
+  })
+  panel.post<{ Body: { action: string; fingerprint: string; operationId: string } }>('/operator/studio-admit', {
+    schema: { body: { type: 'object', additionalProperties: false, required: ['action', 'fingerprint', 'operationId'], properties: {
+      action: { type: 'string', enum: ['write','delete','intake','git','git-remote','deployment-apply','database-apply','config-apply'] },
+      fingerprint: { type: 'string', pattern: '^[0-9a-f]{64}$' },
+      operationId: { type: 'string', pattern: '^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$' },
+    } } },
+  }, (request, reply) => {
+    const session = request.headers['x-nodeveyr-setup-session']
+    const result = typeof session === 'string' ? appState.admitStudio(session, request.body) : 'unauthorized'
+    if (result === 'admitted') return reply.code(204).send()
+    return reply.code(result === 'operation_conflict' ? 409 : 403).send({ code: result === 'step_up_required' ? result : 'studio_access_denied' })
   })
   panel.post<{ Body: RuntimeRequest }>('/operator/runtime-admit', {
     schema: { body: { type: 'object', additionalProperties: false,
       required: ['effect', 'generation', 'fingerprint', 'operationId'], properties: {
         effect: { type: 'string', enum: runtimeEffects },
+        reason: {type:'string',maxLength:240},
         generation: { type: 'integer', minimum: 0, maximum: Number.MAX_SAFE_INTEGER },
         fingerprint: { type: 'string', pattern: '^[0-9a-f]{64}$' },
         operationId: { type: 'string', pattern: '^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$' },
@@ -494,11 +657,13 @@ async function start() {
   })
   panel.addHook('preClose', done => {
     closeStaffEvents()
+    closeRuntimeEvents()
     done()
   })
-  panel.addHook('onClose', (_instance, done) => {
+  panel.addHook('onClose', async () => {
+    clearInterval(discordTimer)
+    await discordJob
     appState.close()
-    done()
   })
   try {
     await panel.listen({ path })

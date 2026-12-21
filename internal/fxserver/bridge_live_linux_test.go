@@ -3,7 +3,9 @@ package fxserver
 import (
 	"bufio"
 	"context"
+	"crypto/rand"
 	"errors"
+	"fmt"
 	"net"
 	"os"
 	"path/filepath"
@@ -42,8 +44,23 @@ func TestLiveBridgeLifecycle(t *testing.T) {
 	license := append([]byte(nil), line...)
 	clear(line)
 	defer clear(license)
-	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 180*time.Second)
 	defer cancel()
+	// The operator explicitly supplied a disposable copy. This resource is
+	// entirely server-side and contains no player or external-service dependency.
+	fixtureName := "nv_stage04_fixture"
+	fixture := filepath.Join(config.Directory, "resources", "[nodeveyr-stage04-fixture]", fixtureName)
+	if err := os.MkdirAll(fixture, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	for name, content := range map[string]string{
+		"fxmanifest.lua": "fx_version 'cerulean'\ngame 'gta5'\nserver_only 'yes'\nserver_script 'server.lua'\n",
+		"server.lua":     "print('NodeVeyr Stage 4 disposable fixture ready')\n",
+	} {
+		if err := atomicFile(filepath.Join(fixture, name), []byte(content)); err != nil {
+			t.Fatal(err)
+		}
+	}
 	game := NewSupervisor(runtime, config, 5*time.Second)
 	t.Cleanup(func() {
 		if err := game.Stop(context.Background()); err != nil {
@@ -84,6 +101,61 @@ func TestLiveBridgeLifecycle(t *testing.T) {
 	if roster := game.Roster(); roster.Bridge.State != "ready" || roster.Sessions == nil || len(roster.Sessions) != 0 {
 		t.Fatal("empty live roster not distinguished from an unavailable roster")
 	}
+	// Exercise actual native resource operations without joining the server.
+	resource := func(name string) (Resource, BridgeStatus, bool) {
+		out := game.Operations()
+		for _, r := range out.Resources {
+			if r.Name == name {
+				return r, out.Bridge, true
+			}
+		}
+		return Resource{}, out.Bridge, false
+	}
+	perform := func(effect, expected string) {
+		t.Helper()
+		r, status, ok := resource(fixtureName)
+		if !ok || status.State != "ready" {
+			t.Fatalf("resource %s unavailable", fixtureName)
+		}
+		var id [16]byte
+		if _, err := rand.Read(id[:]); err != nil {
+			t.Fatal(err)
+		}
+		q := OperationRequest{ID: fmt.Sprintf("%x-%x-%x-%x-%x", id[0:4], id[4:6], id[6:8], id[8:10], id[10:16]), Effect: effect, Boot: status.Boot, Generation: status.Generation, Target: r.Name, Serial: r.Serial}
+		if err := game.QueueOperation(q); err != nil {
+			t.Fatal(effect, err)
+		}
+		deadline := time.Now().Add(12 * time.Second)
+		for time.Now().Before(deadline) && ctx.Err() == nil {
+			out := game.Operations()
+			for _, op := range out.Operations {
+				if op.ID != q.ID {
+					continue
+				}
+				if op.State == "unknown" || op.State == "rejected" {
+					t.Fatal(effect, op.State)
+				}
+				if op.State == "confirmed" {
+					for _, observed := range out.Resources {
+						if observed.Name == r.Name && observed.State == expected && observed.Serial != r.Serial {
+							t.Log(effect, "confirmed", expected)
+							return
+						}
+					}
+				}
+			}
+			time.Sleep(200 * time.Millisecond)
+		}
+		t.Fatal(effect, "did not confirm expected native state")
+	}
+	if r, _, ok := resource(fixtureName); !ok {
+		t.Fatal("fixture resource not discovered")
+	} else if r.State == "started" {
+		perform("resource.stop", "stopped")
+	}
+	perform("resource.start", "started")
+	perform("resource.restart", "started")
+	perform("resource.stop", "stopped")
 	command("stop")
 	wait("stopped Bridge with the vanilla server still ready", func(s BridgeStatus) bool {
 		return s.State == "stale" && s.Generation == first.Generation && s.Players == nil

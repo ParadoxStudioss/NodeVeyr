@@ -1,0 +1,755 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "NodeVeyr Connect",
+    "version": "1.0.0",
+    "description": "Read-only installation-scoped service API. Event retention 24h / 256 records; streams close at 60 seconds. Version 1 stable until a documented replacement; no unsupported version fallback."
+  },
+  "paths": {
+    "/connect/v1/capabilities": {
+      "get": {
+        "operationId": "capabilities",
+        "description": "Read-only discovery, requires any valid installation-scoped service token; TLS, no browser origin.",
+        "parameters": [
+          {
+            "name": "server",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "maxLength": 64
+            }
+          }
+        ],
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Version 1 response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Capabilities"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Denied, expired, revoked or rate limited",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/connect/v1/health": {
+      "get": {
+        "operationId": "health",
+        "description": "Read-only, requires health:read; TLS, exact logical server, no browser origin.",
+        "parameters": [
+          {
+            "name": "server",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "maxLength": 64
+            }
+          }
+        ],
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Version 1 response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Health"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Denied, expired, revoked or rate limited",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/connect/v1/events": {
+      "get": {
+        "operationId": "events",
+        "description": "Read-only, requires events:read; TLS, exact logical server, no browser origin.",
+        "parameters": [
+          {
+            "name": "server",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "maxLength": 64
+            }
+          },
+          {
+            "name": "after",
+            "in": "query",
+            "schema": {
+              "type": "integer",
+              "minimum": 0
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 100
+            }
+          }
+        ],
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Version 1 response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/EventPage"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Denied, expired, revoked or rate limited",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/connect/v1/stream": {
+      "get": {
+        "operationId": "stream",
+        "description": "HTTP/1.1 WebSocket; server sends UTF-8 EventPage envelopes. Client control frames only. Reconnect using cursor; gap means lost/expired history. Token rechecked at most every two seconds; 60-second lease.",
+        "parameters": [
+          {
+            "name": "server",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "maxLength": 64
+            }
+          },
+          {
+            "name": "after",
+            "in": "query",
+            "schema": {
+              "type": "integer",
+              "minimum": 0
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 100
+            }
+          }
+        ],
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "responses": {
+          "101": {
+            "description": "Version 1 response"
+          },
+          "403": {
+            "description": "Denied, expired, revoked or rate limited",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "x-websocket-message-schema": {
+          "$ref": "#/components/schemas/EventPage"
+        }
+      }
+    },
+    "/connect/v1/incidents": {
+      "get": {
+        "operationId": "incidents",
+        "description": "Read-only, requires incidents:read; TLS, exact logical server, no browser origin.",
+        "parameters": [
+          {
+            "name": "server",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "maxLength": 64
+            }
+          },
+          {
+            "name": "after",
+            "in": "query",
+            "schema": {
+              "type": "integer",
+              "minimum": 0
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 100
+            }
+          }
+        ],
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Version 1 response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/IncidentPage"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Denied, expired, revoked or rate limited",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/connect/v1/peer": {
+      "get": {
+        "operationId": "peer",
+        "description": "Read-only, requires peer:read; TLS, exact logical server, no browser origin.",
+        "parameters": [
+          {
+            "name": "server",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "maxLength": 64
+            }
+          },
+          {
+            "name": "nonce",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "minLength": 24,
+              "maxLength": 64
+            }
+          },
+          {
+            "name": "at",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "integer"
+            }
+          }
+        ],
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Version 1 response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PeerFacts"
+                }
+              }
+            },
+            "headers": {
+              "X-NodeVeyr-Signature": {
+                "description": "Hex HMAC-SHA256 of exact response body, using scoped peer token. Verify nonce, server, version and timestamp.",
+                "schema": {
+                  "type": "string",
+                  "pattern": "^[0-9a-f]{64}$"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Denied, expired, revoked or rate limited",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/connect/v1/openapi.json": {
+      "get": {
+        "operationId": "openapi",
+        "description": "Read-only discovery, requires any valid installation-scoped service token; TLS, no browser origin.",
+        "parameters": [
+          {
+            "name": "server",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "maxLength": 64
+            }
+          }
+        ],
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Version 1 response"
+          },
+          "403": {
+            "description": "Denied, expired, revoked or rate limited",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  },
+  "components": {
+    "securitySchemes": {
+      "bearer": {
+        "type": "http",
+        "scheme": "bearer"
+      }
+    },
+    "schemas": {
+      "Facts": {
+        "type": "object",
+        "required": [
+          "health",
+          "ready",
+          "players",
+          "productVersion",
+          "runtimeBuild",
+          "generation",
+          "maintenance",
+          "updateAvailable"
+        ],
+        "properties": {
+          "health": {
+            "type": "string"
+          },
+          "ready": {
+            "type": "boolean"
+          },
+          "players": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "productVersion": {
+            "type": "string"
+          },
+          "runtimeBuild": {
+            "type": "integer"
+          },
+          "generation": {
+            "type": "integer"
+          },
+          "maintenance": {
+            "type": "string"
+          },
+          "updateAvailable": {
+            "type": "boolean"
+          }
+        }
+      },
+      "Event": {
+        "type": "object",
+        "required": [
+          "version",
+          "server",
+          "id",
+          "at",
+          "type",
+          "facts"
+        ],
+        "properties": {
+          "version": {
+            "const": 1
+          },
+          "server": {
+            "type": "string"
+          },
+          "id": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "at": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "type": {
+            "const": "health.changed"
+          },
+          "facts": {
+            "$ref": "#/components/schemas/Facts"
+          }
+        },
+        "additionalProperties": false
+      },
+      "Incident": {
+        "type": "object",
+        "required": [
+          "id",
+          "at",
+          "generation",
+          "severity",
+          "acknowledged"
+        ],
+        "properties": {
+          "id": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "at": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "generation": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "severity": {
+            "type": "string"
+          },
+          "acknowledged": {
+            "type": "boolean"
+          }
+        },
+        "additionalProperties": false
+      },
+      "Health": {
+        "type": "object",
+        "required": [
+          "version",
+          "server",
+          "at",
+          "facts"
+        ],
+        "properties": {
+          "version": {
+            "const": 1
+          },
+          "server": {
+            "type": "string"
+          },
+          "at": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "facts": {
+            "$ref": "#/components/schemas/Facts"
+          }
+        },
+        "additionalProperties": false
+      },
+      "EventPage": {
+        "type": "object",
+        "required": [
+          "version",
+          "events",
+          "cursor",
+          "gap"
+        ],
+        "properties": {
+          "version": {
+            "const": 1
+          },
+          "events": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Event"
+            }
+          },
+          "cursor": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "gap": {
+            "type": "boolean"
+          }
+        },
+        "additionalProperties": false
+      },
+      "IncidentPage": {
+        "type": "object",
+        "required": [
+          "version",
+          "server",
+          "incidents",
+          "cursor"
+        ],
+        "properties": {
+          "version": {
+            "const": 1
+          },
+          "server": {
+            "type": "string"
+          },
+          "incidents": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Incident"
+            }
+          },
+          "cursor": {
+            "type": "integer",
+            "minimum": 0
+          }
+        },
+        "additionalProperties": false
+      },
+      "Capabilities": {
+        "type": "object",
+        "required": [
+          "version",
+          "server",
+          "scopes",
+          "eventTTLSeconds",
+          "maxPage",
+          "streamTTLSeconds",
+          "maxEvents",
+          "mutations"
+        ],
+        "properties": {
+          "version": {
+            "const": 1
+          },
+          "server": {
+            "type": "string"
+          },
+          "scopes": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "eventTTLSeconds": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "maxPage": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "streamTTLSeconds": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "maxEvents": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "mutations": {
+            "const": false
+          }
+        },
+        "additionalProperties": false
+      },
+      "PeerFacts": {
+        "type": "object",
+        "required": [
+          "version",
+          "server",
+          "nonce",
+          "at",
+          "facts",
+          "incidents",
+          "capabilities"
+        ],
+        "properties": {
+          "version": {
+            "const": 1
+          },
+          "server": {
+            "type": "string"
+          },
+          "nonce": {
+            "type": "string"
+          },
+          "at": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "facts": {
+            "$ref": "#/components/schemas/Facts"
+          },
+          "incidents": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Incident"
+            }
+          },
+          "capabilities": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        },
+        "additionalProperties": false
+      },
+      "Error": {
+        "type": "object",
+        "required": [
+          "code"
+        ],
+        "properties": {
+          "code": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": false
+      }
+    }
+  }
+}

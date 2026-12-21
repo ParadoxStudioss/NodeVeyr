@@ -46,3 +46,23 @@ test('Guard distinguishes recent step-up from a challenge consumed for the opera
   assert.equal(decideGuard(owner, 'setup.staff.invite', installation, 'recent', 'setup_support').code, 'allowed')
   assert.equal(decideGuard(staff, 'setup.staff.invite', installation, 'recent', 'setup_support').code, 'denied')
 })
+
+test('Stage 4 player and resource operations require owner scope and recent MFA', () => {
+  for (const action of ['runtime.players.write', 'runtime.resources.write']) {
+    assert.equal(decideGuard(owner, action, installation).code, 'step_up_required')
+    assert.equal(decideGuard(owner, action, installation, 'recent').code, 'allowed')
+    assert.equal(decideGuard(staff, action, installation, 'fresh').code, 'denied')
+    assert.equal(decideGuard(owner, action, { ...installation, tenant: 'other' }, 'fresh').code, 'denied')
+  }
+  assert.equal(decideGuard(owner, 'runtime.operations.read', installation).code, 'allowed')
+  assert.equal(decideGuard(staff, 'runtime.operations.read', installation).code, 'denied')
+})
+
+test('Stage 11 observability mutations and exports require recent owner MFA', () => {
+  for(const action of ['observability.manage','observability.export']) {
+    assert.equal(decideGuard(owner,action,installation).code,'step_up_required')
+    assert.equal(decideGuard(owner,action,installation,'recent').code,'allowed')
+    assert.equal(decideGuard(staff,action,installation,'fresh').code,'denied')
+    assert.equal(decideGuard(owner,action,{...installation,tenant:'other'},'fresh').code,'denied')
+  }
+})

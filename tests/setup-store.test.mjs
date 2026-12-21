@@ -115,6 +115,7 @@ test('a pre-session owner can resume after the schema upgrade', async t => {
   const original = store.claimOwner(token, { ...owner, passwordVerifier })
   store.close()
   const legacy = new DatabaseSync(path)
+  for (const row of legacy.prepare("SELECT name FROM sqlite_schema WHERE type='table' AND (name LIKE 'nv_%' OR name LIKE 'cv_%')").all()) legacy.exec('DROP TABLE '+row.name)
   legacy.exec(`
     DROP TABLE setup_privacy_policy; DROP TABLE setup_staff_access; DROP TABLE guard_audit_anchor; DROP TABLE guard_audit;
     DROP TABLE guard_operations;
@@ -152,6 +153,7 @@ test('a migration 3 enrollment can resume and stage a license without retaining 
   store.close()
 
   const legacy = new DatabaseSync(path)
+  for (const row of legacy.prepare("SELECT name FROM sqlite_schema WHERE type='table' AND (name LIKE 'nv_%' OR name LIKE 'cv_%')").all()) legacy.exec('DROP TABLE '+row.name)
   legacy.exec(`
     DROP TABLE setup_privacy_policy; DROP TABLE setup_staff_access; DROP TABLE guard_audit_anchor; DROP TABLE guard_audit;
     DROP TABLE guard_operations;
@@ -206,7 +208,7 @@ test('two processes claiming with the same valid capability commit exactly one o
   `
   const results = await Promise.all([owner, { ...owner, username: 'fixture-other' }].map(candidate =>
     new Promise((resolve, reject) => {
-      const child = spawn(process.execPath, ['--input-type=module', '-e', script, path], {
+      const child = spawn(process.execPath, ['--experimental-transform-types', '--input-type=module', '-e', script, path], {
         stdio: ['pipe', 'pipe', 'inherit'],
       })
       let output = ''
@@ -265,6 +267,7 @@ test('recovery code rotation and redemption are transactional on a migrated data
 
   const inspection = new DatabaseSync(path)
   try {
+    for (const row of inspection.prepare("SELECT name FROM sqlite_schema WHERE type='table' AND (name LIKE 'nv_%' OR name LIKE 'cv_%')").all()) inspection.exec('DROP TABLE '+row.name)
     inspection.exec(`DROP TABLE setup_privacy_policy; DROP TABLE setup_staff_access; DROP TABLE guard_audit_anchor; DROP TABLE guard_audit;
       DROP TABLE guard_operations;
       DROP TABLE owner_reenrollment;
@@ -305,7 +308,7 @@ test('recovery code rotation and redemption are transactional on a migrated data
     `
     function redeem() {
       return new Promise((resolve, reject) => {
-        const child = spawn(process.execPath, ['--input-type=module', '-e', script, path], {
+        const child = spawn(process.execPath, ['--experimental-transform-types', '--input-type=module', '-e', script, path], {
           stdio: ['pipe', 'pipe', 'inherit'],
         })
         let output = ''
@@ -391,6 +394,7 @@ test('local recovery migrates the owner and revokes old credentials atomically',
     assert.equal(store.advanceGameSetup(session, 'stage', { fingerprint: 'fixture', seal: () => license }), 'allocation_readiness')
     const { id } = store.setupOwner()
     store.close()
+    for (const row of inspection.prepare("SELECT name FROM sqlite_schema WHERE type='table' AND (name LIKE 'nv_%' OR name LIKE 'cv_%')").all()) inspection.exec('DROP TABLE '+row.name)
     inspection.exec(`
       DROP TABLE setup_privacy_policy; DROP TABLE setup_staff_access; DROP TABLE guard_audit_anchor; DROP TABLE guard_audit;
       DROP TABLE guard_operations;
@@ -570,6 +574,7 @@ test('the protected audit head covers legacy receipts, tampering, tail loss and 
     assert.equal(store.advanceGameSetup(session, 'stage', license, 'stage-key'), 'allocation_readiness')
     assert.equal(store.verifySetupAudit(session), 'anchor_unavailable')
     store.close()
+    for (const row of inspection.prepare("SELECT name FROM sqlite_schema WHERE type='table' AND (name LIKE 'nv_%' OR name LIKE 'cv_%')").all()) inspection.exec('DROP TABLE '+row.name)
     inspection.exec('DROP TABLE setup_privacy_policy; DROP TABLE setup_staff_access; DROP TABLE guard_audit_anchor; DELETE FROM app_migrations WHERE version >= 10')
     store = new SetupStore(path, Date.now, 'local', key)
     assert.equal(store.verifySetupAudit(claimed), 'unauthorized')
@@ -702,6 +707,7 @@ test('a later migration conflict rolls back the full upgrade and keeps the exist
   store.close()
   const inspection = new DatabaseSync(path)
   try {
+    for (const row of inspection.prepare("SELECT name FROM sqlite_schema WHERE type='table' AND (name LIKE 'nv_%' OR name LIKE 'cv_%')").all()) inspection.exec('DROP TABLE '+row.name)
     inspection.exec(`
       DROP TABLE setup_privacy_policy; DROP TABLE setup_staff_access; DROP TABLE guard_audit_anchor;
       DELETE FROM app_migrations WHERE version >= 10;
@@ -715,7 +721,7 @@ test('a later migration conflict rolls back the full upgrade and keeps the exist
     store = new SetupStore(path)
     try {
       assert.equal(store.phase(), 'mfa_enrollment')
-      assert.equal(inspection.prepare('SELECT max(version) AS version FROM app_migrations').get().version, 12)
+      assert.equal(inspection.prepare('SELECT max(version) AS version FROM app_migrations').get().version, 15)
     } finally {
       store.close()
     }

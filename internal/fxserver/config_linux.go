@@ -54,10 +54,13 @@ func (a Allocation) probe() error {
 }
 
 type GameConfig struct {
-	Directory  string     `json:"-"`
-	Allocation Allocation `json:"allocation"`
-	MaxClients int        `json:"maxClients"`
-	GameBuild  int        `json:"gameBuild"`
+	Directory          string            `json:"-"`
+	Allocation         Allocation        `json:"allocation"`
+	MaxClients         int               `json:"maxClients"`
+	GameBuild          int               `json:"gameBuild"`
+	FrameworkSettings  map[string]string `json:"frameworkSettings,omitempty"`
+	FrameworkResources []string          `json:"frameworkResources,omitempty"`
+	StudioResource     string            `json:"-"`
 }
 
 func Configure(ctx context.Context, data string, allocation Allocation) (GameConfig, error) {
@@ -139,6 +142,8 @@ func loadOwnerConfig(directory string, allocation Allocation) (GameConfig, error
 	if parsed.GameBuild != 0 {
 		config.GameBuild = parsed.GameBuild
 	}
+	config.FrameworkSettings = parsed.FrameworkSettings
+	config.FrameworkResources = parsed.Resources
 	return config, nil
 }
 
@@ -154,11 +159,15 @@ func ownedDirectory(directory string) error {
 }
 
 func readPrivate(filename string) ([]byte, error) {
+	return readPrivateBounded(filename, 64<<10)
+}
+
+func readPrivateBounded(filename string, maxBytes int64) ([]byte, error) {
 	info, err := os.Lstat(filename)
 	if err != nil {
 		return nil, err
 	}
-	if !info.Mode().IsRegular() || info.Size() > 64<<10 || info.Mode().Perm()&0o077 != 0 || info.Sys().(*syscall.Stat_t).Uid != uint32(os.Geteuid()) {
+	if !info.Mode().IsRegular() || info.Size() > maxBytes || info.Mode().Perm()&0o077 != 0 || info.Sys().(*syscall.Stat_t).Uid != uint32(os.Geteuid()) {
 		return nil, errors.New("game configuration file must be private and owned by the workload UID")
 	}
 	return os.ReadFile(filename)

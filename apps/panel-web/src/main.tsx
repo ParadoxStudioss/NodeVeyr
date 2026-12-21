@@ -1,7 +1,9 @@
+import { CommunityWorkspace, PublicCommunity } from './community-workspace.tsx'
 import { StrictMode, useEffect, useRef, useState, type MouseEvent, type ReactNode } from 'react'
 import { createRoot } from 'react-dom/client'
 import { isReadiness, type Readiness } from '@nodeveyr/contracts'
 import { designTokens } from '@nodeveyr/ui'
+import { ModerationWorkspace } from './moderation-workspace.tsx'
 import { OwnerSetup } from './owner-setup'
 import wordmark from '../../../branding/logos/svg/nodeveyr-horizontal-dark.svg'
 import mark from '../../../branding/logos/svg/nodeveyr-mark-dark.svg'
@@ -11,6 +13,7 @@ import preferencesIcon from '../../../branding/icons/settings.svg'
 import favicon from '../../../branding/icons/favicon.ico'
 import 'virtual:nodeveyr-tokens.css'
 import './shell.css'
+try { document.documentElement.dataset.reduce = String(localStorage.getItem('nodeveyr.reduce-motion') === 'true') } catch {}
 
 const routes = [
   { path: '/', title: 'Overview', icon: overviewIcon },
@@ -286,6 +289,7 @@ function App() {
           <label><input type="checkbox" checked={reduce} onChange={event => {
             const next = event.target.checked
             savePreference('nodeveyr.reduce-motion', next)
+            document.documentElement.dataset.reduce = String(next)
             setReduce(next)
           }} /> Reduce motion</label>
         </section> : <>
@@ -323,4 +327,4 @@ function App() {
   </div>
 }
 
-createRoot(document.getElementById('root')!).render(<StrictMode><OwnerSetup><App /></OwnerSetup></StrictMode>)
+createRoot(document.getElementById('root')!).render(<StrictMode>{location.pathname==='/portal'?<main className="card"><CommunityWorkspace portal /></main>:location.pathname==='/status'?<main><PublicCommunity /></main>:new URLSearchParams(location.search).get("staff")==="1"?<main className="card"><ModerationWorkspace staffOnly /><CommunityWorkspace staff /></main>:<OwnerSetup><App /></OwnerSetup>}</StrictMode>)

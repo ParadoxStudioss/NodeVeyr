@@ -5,6 +5,10 @@
 !cmd/**
 !internal/
 !internal/**
+!game/
+!game/admin.go
+!game/nodeveyr_admin/
+!game/nodeveyr_admin/**
 !package.json
 !package-lock.json
 !tsconfig.json

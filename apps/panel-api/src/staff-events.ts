@@ -9,6 +9,7 @@ export function attachStaffEvents(server: Server, authorizedPanel: (request: Inc
     socket.end(`HTTP/1.1 ${status}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n`)
   }
   const upgrade = (request: IncomingMessage, socket: Duplex, head: Buffer) => {
+    if (request.url === '/runtime/events') return
     socket.on('error', () => socket.destroy())
     if (request.url !== '/setup/staff/events' || !authorizedPanel(request)) return reject(socket, '404 Not Found')
     const token = request.headers['x-nodeveyr-setup-session']

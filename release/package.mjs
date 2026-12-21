@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto'
-import { execFileSync } from 'node:child_process'
+import { canonicalTar, verifyPayload } from './artifact-integrity.mjs'
 import { chmod, copyFile, lstat, mkdir, readFile, readdir, writeFile } from 'node:fs/promises'
 import { basename, join } from 'node:path'
 
@@ -40,6 +40,7 @@ async function verifyAssets(directory) {
 if (process.argv.includes('--verify-only')) {
   assertFileSet(await list(tree), payload)
   await verifyAssets(join(tree, 'public'))
+  await verifyPayload(destination, payload, pins.sourceDateEpoch)
   if ((await readFile(join(tree, 'public/asset-manifest.json'), 'utf8')) !== (await readFile(join(web, 'asset-manifest.json'), 'utf8'))) throw new Error('Payload asset manifest differs')
 } else {
   assertFileSet(await list(web), [...approved, 'asset-manifest.json'].sort())
@@ -79,9 +80,6 @@ if (process.argv.includes('--verify-only')) {
   assertFileSet(await list(tree), payload)
   const hashes = await Promise.all(payload.map(async name => sha256(await readFile(join(tree, name))) + '  ' + name))
   await writeFile(join(destination, 'SHA256SUMS'), hashes.join('\n') + '\n')
-  execFileSync('tar', [
-    '--format=ustar', '--sort=name', '--mtime=@' + pins.sourceDateEpoch,
-    '--owner=0', '--group=0', '--numeric-owner', '--mode=u+rwX,go+rX,go-w',
-    '-cf', join(destination, 'nodeveyr-linux-amd64.tar'), '-C', tree, '.',
-  ], { stdio: 'inherit' })
+  canonicalTar(tree, join(destination, 'nodeveyr-linux-amd64.tar'), pins.sourceDateEpoch)
+  await verifyPayload(destination, payload, pins.sourceDateEpoch)
 }

@@ -14,6 +14,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -255,7 +256,7 @@ func operatorPath(data string) string {
 	return filepath.Join(data, "run", "operator", "setup.sock")
 }
 
-func startSetupOperator(data string, panel *core.Panel, game *fxserver.Supervisor) (*http.Server, error) {
+func startSetupOperator(data string, panel *core.Panel, game *fxserver.Supervisor, manager *updateManager) (*http.Server, error) {
 	path := operatorPath(data)
 	directory := filepath.Dir(path)
 	if err := os.Mkdir(directory, 0o700); err != nil && !errors.Is(err, os.ErrExist) {
@@ -286,6 +287,9 @@ func startSetupOperator(data string, panel *core.Panel, game *fxserver.Superviso
 		return nil, err
 	}
 	mux := http.NewServeMux()
+	if manager != nil {
+		manager.registerOperator(mux)
+	}
 	mux.HandleFunc("POST /claim", func(w http.ResponseWriter, r *http.Request) {
 		response, err := panel.IssueClaim(r.Context())
 		writeSetupResponse(w, response, err)
@@ -297,6 +301,22 @@ func startSetupOperator(data string, panel *core.Panel, game *fxserver.Superviso
 	if game != nil {
 		mux.HandleFunc("GET /runtime-inspect", runtimeInspectHandler(game))
 	}
+	// This socket is private to the workload UID; the Panel independently authorizes every browser stream frame.
+	mux.HandleFunc("GET /runtime-events", func(w http.ResponseWriter, r *http.Request) {
+		after, err := strconv.ParseUint(r.URL.Query().Get("after"), 10, 64)
+		if err != nil {
+			reply(w, 400, map[string]any{"code": "invalid_console_cursor"})
+			return
+		}
+		frame := map[string]any{"roster": fxserver.RosterSnapshot{Bridge: fxserver.BridgeStatus{State: "offline"}}, "operations": fxserver.OperationsSnapshot{Bridge: fxserver.BridgeStatus{State: "offline"}}, "console": fxserver.ConsolePage{}}
+		if game != nil {
+			snapshot := game.LiveFrame(after)
+			frame["roster"] = snapshot.Roster
+			frame["operations"] = snapshot.Operations
+			frame["console"] = snapshot.Console
+		}
+		reply(w, 200, frame)
+	})
 	server := &http.Server{
 		Handler: mux, ReadHeaderTimeout: time.Second, ReadTimeout: time.Second,
 		WriteTimeout: 2 * time.Second, MaxHeaderBytes: 2048,

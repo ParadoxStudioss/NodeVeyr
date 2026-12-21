@@ -83,10 +83,7 @@ func (b *runtimeBridge) playerSessions(players []bridgePlayer, count int) ([]Pla
 			if err != nil {
 				return nil, false
 			}
-			mac := hmac.New(sha256.New, b.personKey)
-			_, _ = mac.Write([]byte("nodeveyr / player / rockstar online services / v1\x00"))
-			_, _ = mac.Write(identity)
-			person = base64.RawURLEncoding.EncodeToString(mac.Sum(nil))
+			person = personIdentity(b.personKey, identity)
 		}
 		name := strings.TrimSpace(strings.Map(func(r rune) rune {
 			if unicode.IsControl(r) || unicode.In(r, unicode.Cf) {
@@ -110,7 +107,7 @@ func (s *Supervisor) Roster() RosterSnapshot {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	status := b.statusLocked(time.Now())
-	if status.State == "ready" && b.capability != rosterCapability {
+	if status.State == "ready" && b.capability != rosterCapability && b.capability != operationsCapability {
 		status.State = "unsupported"
 	}
 	snapshot := RosterSnapshot{Bridge: status}
@@ -118,4 +115,12 @@ func (s *Supervisor) Roster() RosterSnapshot {
 		snapshot.Sessions = slices.Clone(b.roster)
 	}
 	return snapshot
+}
+
+// Derive the exact Stage 4 identity for admission and migration compatibility.
+func personIdentity(key, identity []byte) string {
+	mac := hmac.New(sha256.New, key)
+	_, _ = mac.Write([]byte("nodeveyr / player / rockstar online services / v1\x00"))
+	_, _ = mac.Write(identity)
+	return base64.RawURLEncoding.EncodeToString(mac.Sum(nil))
 }

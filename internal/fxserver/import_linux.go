@@ -4,18 +4,21 @@ import (
 	"bufio"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
+	"path"
 	"strconv"
 	"strings"
 )
 
 type ConfigPreview struct {
-	Files      []string   `json:"files"`
-	Allocation Allocation `json:"allocation"`
-	MaxClients int        `json:"maxClients,omitempty"`
-	GameBuild  int        `json:"gameBuild,omitempty"`
-	Resources  []string   `json:"resources,omitempty"`
+	Files             []string          `json:"files"`
+	Allocation        Allocation        `json:"allocation"`
+	MaxClients        int               `json:"maxClients,omitempty"`
+	GameBuild         int               `json:"gameBuild,omitempty"`
+	Resources         []string          `json:"resources,omitempty"`
+	FrameworkSettings map[string]string `json:"frameworkSettings,omitempty"`
 }
 
 // PreviewImport reads a copy of an existing configuration and reports recognized fields without applying them.
@@ -98,6 +101,25 @@ func (p *ConfigPreview) add(root *os.Root, fields []string, ownerOnly bool) erro
 		return errors.New("duplicate or out-of-range owner configuration value")
 	}
 	if ownerOnly {
+		if command == "set" && len(fields) == 3 && validFrameworkSetting(fields[1], fields[2]) {
+			if p.FrameworkSettings == nil {
+				p.FrameworkSettings = map[string]string{}
+			}
+			if _, exists := p.FrameworkSettings[fields[1]]; exists {
+				return errors.New("duplicate framework setting")
+			}
+			p.FrameworkSettings[fields[1]] = fields[2]
+			return nil
+		}
+		if command == "ensure" && len(fields) == 2 && resourceName.MatchString(fields[1]) && !protectedResources[fields[1]] && len(p.Resources) < 64 && configuredResource(root, fields[1]) {
+			for _, name := range p.Resources {
+				if name == fields[1] {
+					return errors.New("duplicate resource startup")
+				}
+			}
+			p.Resources = append(p.Resources, fields[1])
+			return nil
+		}
 		return errors.New("configuration directive is not owned by owner.cfg")
 	}
 	switch command {
@@ -164,4 +186,45 @@ func configFields(line string) ([]string, error) {
 		fields = append(fields, value)
 	}
 	return fields, nil
+}
+
+// Resolve only an installed, uniquely named local resource with a real manifest.
+// Direct resources and one bracketed resource group are supported. No arbitrary
+// path, symlink, hidden tree or recursive filesystem scan is accepted.
+func configuredResource(root *os.Root, name string) bool {
+	if root == nil {
+		return false
+	}
+	found := 0
+	check := func(dir string) {
+		info, e := root.Lstat(dir)
+		if e != nil || !info.IsDir() {
+			return
+		}
+		for _, manifest := range []string{"fxmanifest.lua", "__resource.lua"} {
+			m, e := root.Lstat(path.Join(dir, manifest))
+			if e == nil && m.Mode().IsRegular() {
+				found++
+				return
+			}
+		}
+	}
+	check(path.Join("resources", name))
+	f, e := root.Open("resources")
+	if e != nil {
+		return false
+	}
+	defer f.Close()
+	entries, e := f.ReadDir(257)
+	if e != nil && !errors.Is(e, io.EOF) || len(entries) > 256 {
+		return false
+	}
+	for _, entry := range entries {
+		n := entry.Name()
+		if !entry.IsDir() || len(n) < 3 || len(n) > 98 || !strings.HasPrefix(n, "[") || !strings.HasSuffix(n, "]") || !resourceName.MatchString(n[1:len(n)-1]) {
+			continue
+		}
+		check(path.Join("resources", n, name))
+	}
+	return found == 1
 }

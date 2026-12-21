@@ -1,6 +1,20 @@
+import { MotionPreference } from './interaction-preferences.tsx'
+import { ConnectWorkspace } from './connect-workspace.tsx'
+import { ClusterWorkspace } from './cluster-workspace.tsx'
+import { AutomationWorkspace } from './automation-workspace.tsx'
+import { IntelligenceWorkspace } from './intelligence-workspace.tsx'
+import { StudioWorkspace } from './studio-workspace.tsx'
+import { VaultWorkspace } from './vault-workspace.tsx'
+import { TelemetryWorkspace } from './telemetry-workspace.tsx'
+import { WorldWorkspace } from './world-workspace.tsx'
+import { FrameworkWorkspace } from './framework-workspace.tsx'
+import { CommunityWorkspace } from './community-workspace.tsx'
 import { useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react'
 import wordmark from '../../../branding/logos/svg/nodeveyr-horizontal-dark.svg'
+import { UpdatesWorkspace } from './updates-workspace.tsx'
+import { ModerationWorkspace } from './moderation-workspace.tsx'
 import { RosterInspector } from './roster-inspector.tsx'
+import { useRuntimeEvents, type RuntimeStream } from './runtime-events.ts'
 
 type GamePhase = 'secret_staging' | 'allocation_readiness' | 'game_deferred'
 type Phase = 'loading' | 'owner_claim' | 'mfa_enrollment' | 'resume_required' | 'resume_mfa' | GamePhase | 'unavailable'
@@ -30,7 +44,7 @@ const gameProcessStates = {
   failed: 'FXServer exited with an error',
 } as const
 
-function GameProcessStatus() {
+function GameProcessStatus({ stream }: { stream: RuntimeStream }) {
   const [revision, refresh] = useState(0)
   const [message, setMessage] = useState('Checking FXServer process status…')
   const [runtime, setRuntime] = useState<{ state: string; generation?: number; server?: { ready: boolean; players?: number }; restart?: { state: string; dueAt?: string } }>()
@@ -41,40 +55,43 @@ function GameProcessStatus() {
   const [consolePage, setConsolePage] = useState<{ gap: boolean; lines: { cursor: number; text: string }[] }>({ gap: false, lines: [] })
   const consoleRef = useRef<HTMLDivElement>(null)
   const tailPinned = useRef(true)
+  useEffect(() => { if (follow && stream.connected && stream.frame) setConsolePage(stream.frame.console) }, [stream, follow])
   useEffect(() => {
     const output = consoleRef.current
     if (output && follow && tailPinned.current) output.scrollTop = output.scrollHeight
   }, [consolePage, follow])
   useEffect(() => {
     const request = new AbortController()
+    let timer: number | undefined
     async function read() {
       try {
-        const response = await fetch('/api/runtime/status', { signal: request.signal, cache: 'no-store' })
+        const response = await fetch('/api/runtime/status', { signal: AbortSignal.any([request.signal, AbortSignal.timeout(4500)]), cache: 'no-store' })
         if (response.status === 403) {
-          setMessage('An authenticated owner session is required')
+          setRuntime(undefined); setConsolePage({ gap: false, lines: [] }); setActivity(''); setMessage('An authenticated owner session is required')
           return
         }
         if (!response.ok) throw new Error('Runtime status unavailable')
         const status = await response.json() as NonNullable<typeof runtime> & { build?: number }
         const { state, build } = status
         if (typeof state !== 'string' || !Object.hasOwn(gameProcessStates, state)) throw new Error('Invalid runtime status')
+        if (request.signal.aborted) return
         setRuntime(status)
         const label = gameProcessStates[state as keyof typeof gameProcessStates]
         setMessage(Number.isSafeInteger(build) ? `${label} (build ${build})` : label)
-        if (follow && state !== 'inactive') {
-          const output = await fetch('/api/runtime/console?after=0', { signal: request.signal, cache: 'no-store' })
+        if (follow && !stream.connected && state !== 'inactive') {
+          const output = await fetch('/api/runtime/console?after=0', { signal: AbortSignal.any([request.signal, AbortSignal.timeout(4500)]), cache: 'no-store' })
           if (output.ok) {
-            setConsolePage(await output.json() as typeof consolePage)
+            const page = await output.json() as typeof consolePage
+            if (!request.signal.aborted) setConsolePage({ ...page, lines: page.lines.slice(-300) })
           }
         }
       } catch {
-        if (!request.signal.aborted) setMessage('Unable to read FXServer process status')
-      }
+        if (!request.signal.aborted) { setRuntime(undefined); setMessage('Unable to read FXServer process status') }
+      } finally { if (!request.signal.aborted) timer = window.setTimeout(() => void read(), 3000) }
     }
     void read()
-    const timer = window.setInterval(() => void read(), 3000)
-    return () => { request.abort(); window.clearInterval(timer) }
-  }, [revision, follow])
+    return () => { request.abort(); window.clearTimeout(timer) }
+  }, [revision, follow, stream.connected])
 
   async function apply(effect: string, fields: { command?: string; delaySeconds?: number } = {}) {
     if (runtime?.generation === undefined || busy) return
@@ -163,6 +180,60 @@ function GameProcessStatus() {
     </>}
   </section>
 }
+function RuntimeWorkspace() {
+  const stream = useRuntimeEvents()
+  const [inspect, setInspect] = useState<string>()
+  if (stream.revoked) return <p role="alert">Runtime access was revoked. Return to this workspace after reauthorization.</p>
+  return <><GameProcessStatus stream={stream} /><TelemetryWorkspace /><RosterInspector stream={stream} onInspect={setInspect} /><FrameworkWorkspace stream={stream} /><WorldWorkspace /><ModerationWorkspace initialSession={inspect} /></>
+}
+const ownerViews = [
+  ['runtime', 'Runtime', RuntimeWorkspace], ['updates', 'Updates', UpdatesWorkspace],
+  ['vault', 'Vault', VaultWorkspace], ['studio', 'Studio', StudioWorkspace],
+  ['intelligence', 'Intelligence', IntelligenceWorkspace], ['automation', 'Automation', AutomationWorkspace],
+  ['cluster', 'Cluster', ClusterWorkspace], ['connect', 'Connect', ConnectWorkspace], ['community', 'Community', CommunityWorkspace],
+] as const
+function ownerView() { const key = new URL(location.href).searchParams.get('workspace'); return ownerViews.find(item => item[0] === key)?.[0] ?? 'runtime' }
+function OwnerWorkspaces() {
+  const [view, setView] = useState(ownerView)
+  const [collapsed, setCollapsed] = useState(() => { try { return localStorage.getItem('nodeveyr.owner-nav') === 'true' } catch { return false } })
+  const [query, setQuery] = useState('')
+  const palette = useRef<HTMLDialogElement>(null)
+  const paletteTrigger = useRef<HTMLElement | null>(null)
+  const heading = useRef<HTMLHeadingElement>(null)
+  const scrolls = useRef(new Map<string, number>())
+  const scroll = useRef<HTMLDivElement>(null)
+  const current = ownerViews.find(item => item[0] === view) ?? ownerViews[0]
+  const Workspace = current[2]
+  useEffect(() => { const restore = () => { setView(ownerView()); requestAnimationFrame(() => heading.current?.focus({preventScroll:true})) }; window.addEventListener('popstate', restore); return () => window.removeEventListener('popstate', restore) }, [])
+  useEffect(() => { if (scroll.current) scroll.current.scrollTop = scrolls.current.get(view) ?? 0 }, [view])
+  function openCommands() {
+    if (!palette.current || palette.current.open || document.querySelector('dialog[open]')) return
+    paletteTrigger.current = document.activeElement as HTMLElement | null; setQuery(''); palette.current.showModal()
+  }
+  useEffect(() => {
+    const key = (event: KeyboardEvent) => { if ((event.ctrlKey || event.metaKey) && !event.altKey && event.key.toLowerCase() === 'k') { if (document.querySelector('dialog[open]')) return; event.preventDefault(); openCommands() } }
+    window.addEventListener('keydown', key); return () => window.removeEventListener('keydown', key)
+  }, [])
+  function go(next: typeof view) {
+    if (palette.current?.open) { if (next !== view) paletteTrigger.current = null; palette.current.close() }
+    if (next === view) return
+    const url = new URL(location.href); url.searchParams.set('workspace', next)
+    for (const key of ['playerSession', 'resource', 'resourceVersion']) url.searchParams.delete(key)
+    history.pushState(null, '', url); setView(next); requestAnimationFrame(() => heading.current?.focus({ preventScroll: true }))
+  }
+  return <section className="nv-owner-workspaces" aria-label="Owner administration" data-collapsed={collapsed}>
+    <header className="nv-owner-context"><div><small>Local installation · Owner</small><h2 ref={heading} tabIndex={-1}>{current[1]}</h2></div><div className="nv-owner-nav"><MotionPreference /><button type="button" className="secondary" onClick={openCommands}>Go to · Ctrl / ⌘ K</button></div></header>
+    <nav aria-label="Owner workspaces" className="nv-owner-nav"><button type="button" className="secondary" aria-expanded={!collapsed} aria-controls="nv-owner-links" onClick={() => { const next = !collapsed; setCollapsed(next); try { localStorage.setItem('nodeveyr.owner-nav', String(next)) } catch {} }}>{collapsed ? 'Show workspaces' : 'Hide workspaces'}</button>
+      <div id="nv-owner-links" hidden={collapsed}>{ownerViews.map(item => <button key={item[0]} type="button" className="secondary" aria-current={view === item[0] ? 'page' : undefined} onClick={() => go(item[0])}>{item[1]}</button>)}</div>
+    </nav>
+    <dialog ref={palette} aria-label="Go to owner workspace" className="palette" onClose={() => { paletteTrigger.current?.focus({ preventScroll: true }) }}>
+      <div className="palette-header"><h2>Go to workspace</h2><button type="button" className="secondary" onClick={() => palette.current?.close()}>Close</button></div>
+      <label>Find workspace<input autoFocus value={query} onChange={event => setQuery(event.target.value)} onKeyDown={event => { if (event.key === 'Enter') { const next = ownerViews.find(item => item[1].toLowerCase().includes(query.toLowerCase())); if (next) { event.preventDefault(); go(next[0]) } } }} /></label>
+      <div className="command-list">{ownerViews.filter(item => item[1].toLowerCase().includes(query.toLowerCase())).map(item => <button key={item[0]} type="button" className="secondary" onClick={() => go(item[0])}>{item[1]}</button>)}</div>
+    </dialog>
+    <div className="nv-owner-view" role="region" aria-label={`${current[1]} workspace`} tabIndex={0} ref={scroll} onScroll={event => scrolls.current.set(view, event.currentTarget.scrollTop)}><Workspace key={view} /></div>
+  </section>
+}
 export function OwnerSetup({ children }: { children: ReactNode }) {
   const https = window.location.protocol === 'https:'
   const [phase, setPhase] = useState<Phase>('loading')
@@ -202,6 +273,29 @@ export function OwnerSetup({ children }: { children: ReactNode }) {
     void readPhase()
     return () => lifetime.abort()
   }, [https, revision])
+
+  // Recheck the existing Guard-backed session even in workspaces with no active socket.
+  // Fail closed on explicit revocation; temporary transport loss remains a local status error.
+  useEffect(() => {
+    if (!https || !isGamePhase(phase) || submitting || changingOwner) return
+    const life = new AbortController()
+    let timer: number | undefined, checking = false
+    const check = async () => {
+      if (checking || life.signal.aborted) return
+      checking = true
+      try {
+        const response = await fetch('/api/setup', { cache: 'no-store', signal: AbortSignal.any([life.signal, AbortSignal.timeout(3000)]) })
+        const result = response.ok ? await response.json() : undefined
+        if (!life.signal.aborted && (response.status === 401 || response.status === 403 || (response.ok && result?.canResume !== true))) {
+          setRecoveryCodes([]); setEnrollmentKey(''); setStepUpRequired(false); setMessage('Owner session expired or was revoked. Sign in again.'); setPhase('loading'); retry(value => value + 1)
+        }
+      } catch { /* Do not infer revocation from network failure. Domain actions still require Guard. */ }
+      finally { checking = false; if (!life.signal.aborted) timer = window.setTimeout(check, 5000) }
+    }
+    const visible = () => { if (!document.hidden && !checking) { window.clearTimeout(timer); void check() } }
+    document.addEventListener('visibilitychange', visible); timer = window.setTimeout(check, 5000)
+    return () => { life.abort(); window.clearTimeout(timer); document.removeEventListener('visibilitychange', visible) }
+  }, [https, phase, submitting, changingOwner])
 
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
@@ -424,7 +518,7 @@ export function OwnerSetup({ children }: { children: ReactNode }) {
 
   if (!https) return children
 
-  return <main className="setup">
+  return <main className={isGamePhase(phase) && !changingOwner ? "setup setup--owner" : "setup"}>
     <img className="setup-brand" src={wordmark} alt="NodeVeyr" />
     <section className="card setup-card" aria-labelledby="setup-title">
       {changingOwner && isGamePhase(phase) ? <>
@@ -552,7 +646,7 @@ export function OwnerSetup({ children }: { children: ReactNode }) {
         <h1 id="setup-title">Setup unavailable</h1>
         <button type="button" className="secondary" onClick={() => { setPhase('loading'); retry(value => value + 1) }}>Try again</button>
       </> : <h1 id="setup-title" role="status">Loading setup…</h1>}
-      {isGamePhase(phase) && !changingOwner && <><GameProcessStatus /><RosterInspector /></>}
+      {isGamePhase(phase) && !changingOwner && <OwnerWorkspaces />}
       {isGamePhase(phase) && !changingOwner && <details>
         <summary>Recovery codes</summary>
         {recoveryCodes.length ? <>

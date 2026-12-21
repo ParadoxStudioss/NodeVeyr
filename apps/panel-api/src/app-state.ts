@@ -36,5 +36,5 @@ export function openAppState(root: string, instanceId: string, key: KeyObject | 
   }
   // Only enable WAL on the verified Linux ext filesystem used by the local data volume.
   const journal = statfsSync(app).type === 0xef53 ? 'wal' : 'delete'
-  return new SetupStore(database, Date.now, instanceId, key, journal)
+  return new SetupStore(database, Date.now, instanceId, key, journal, root)
 }

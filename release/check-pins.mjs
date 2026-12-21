@@ -22,5 +22,5 @@ if (npm && execFileSync(process.execPath, [npm, '--version'], { cwd: root, encod
 if (sha256(read('package-lock.json').replaceAll('\r\n', '\n')) !== pins.npmLockSha256) fail('npm lock differs from reviewed checksum')
 if (!read('go.mod').split(/\r?\n/).includes('toolchain go' + pins.go)) fail('Go manifest differs from pin')
 const images = [...read('images/runtime/Dockerfile').matchAll(/^FROM --platform=linux\/amd64 (\S+)/gm)].map(match => match[1])
-if (JSON.stringify(images) !== JSON.stringify([pins.goImage, pins.nodeImage, pins.nodeImage])) fail('Image digests differ from pins')
+if (JSON.stringify(images) !== JSON.stringify([pins.nodeImage, pins.goImage, pins.nodeImage])) fail('Image digests differ from pins')
 if (pins.target !== 'linux/amd64' || pins.sourceDateEpoch !== 0) fail('Packaging platform or epoch differs from policy')

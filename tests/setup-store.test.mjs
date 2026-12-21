@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
 import { argon2Sync, createHash, createSecretKey, randomBytes } from 'node:crypto'
-import { copyFileSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { copyFileSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
@@ -21,6 +21,22 @@ function fixtureDatabase(t) {
   t.after(() => rmSync(directory, { recursive: true, force: true }))
   return join(directory, 'app.sqlite')
 }
+
+test('a fresh app database matches the packaged Core schema baseline', t => {
+  const updater = readFileSync(new URL('../internal/updater/store_linux.go', import.meta.url), 'utf8')
+  const baseline = updater.match(/^const BaseSchema = (\d+)$/m)
+  assert.ok(baseline, 'Core must declare the base release schema')
+  const path = fixtureDatabase(t)
+  const store = new SetupStore(path)
+  store.close()
+  const inspection = new DatabaseSync(path, { readOnly: true })
+  try {
+    const { count } = inspection.prepare('SELECT count(*) AS count FROM app_migrations').get()
+    assert.equal(count, Number(baseline[1]))
+  } finally {
+    inspection.close()
+  }
+})
 
 test('owner claim validates inputs and persists a salted Argon2id verifier', async t => {
   const path = fixtureDatabase(t)

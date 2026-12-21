@@ -20,7 +20,7 @@ import (
 )
 
 const BaseRelease = "base"
-const BaseSchema = 13
+const BaseSchema = 15
 
 var assetPattern = regexp.MustCompile(`^public/assets/[a-zA-Z0-9._-]+\.(js|css|svg|ico)$`)
 var requiredFiles = []string{"nodeveyr", "panel.cjs", "public/index.html", "public/asset-manifest.json", "sbom.json", "THIRD_PARTY_NOTICES.txt"}

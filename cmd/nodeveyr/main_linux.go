@@ -45,7 +45,7 @@ func main() {
 }
 
 func run(args []string) error {
-	const usage = "usage: nodeveyr {provider-serve|serve|doctor|setup-claim|setup-recover-owner|runtime-install|runtime-configure|runtime-inspect|config-preview|update-status|update-configure|update-configure-offline|update-check|update-approve|update-postpone|update-recover|update-rollback}"
+	const usage = "usage: nodeveyr {provider-serve|provider-preload|serve|doctor|setup-claim|setup-recover-owner|runtime-install|runtime-configure|runtime-inspect|config-preview|update-status|update-configure|update-configure-offline|update-check|update-approve|update-postpone|update-recover|update-rollback}"
 	if len(args) == 0 {
 		return errors.New(usage)
 	}
@@ -68,6 +68,13 @@ func run(args []string) error {
 		args = []string{"serve", "--data", p.data, "--listen", p.listen, "--tls-cert", p.cert, "--tls-key", p.key, "--update-root", p.anchor.File, "--update-root-sha256", p.anchor.SHA256}
 	}
 	switch args[0] {
+	case "provider-preload":
+		if len(args) != 1 {
+			return errors.New("provider-preload uses validated environment variables only")
+		}
+		ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
+		defer cancel()
+		return providerPreload(ctx)
 	case "setup-claim", "setup-recover-owner":
 		return runSetupOperator(args[0], args[1:])
 	case "runtime-install":

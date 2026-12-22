@@ -10,6 +10,7 @@ test('PTDL_v2 export matches generated variable, startup and installation contra
 test('release egg requires a pinned image and deployment with distinct allocations', () => {
     const digest = 'ghcr.io/example/nodeveyr@sha256:' + 'a'.repeat(64);
     const deployment = {
+        installerImage: 'ghcr.io/example/nodeveyr-installer@sha256:' + 'c'.repeat(64),
         publicAuthority: 'panel.provider.example.com:443',
         gamePort: 30120,
         webPort: 40420,
@@ -18,6 +19,8 @@ test('release egg requires a pinned image and deployment with distinct allocatio
     };
     const result = egg(digest, 'example/releases', deployment);
     assert.equal(Object.values(result.docker_images)[0], digest);
+    assert.equal(result.scripts.installation.container, deployment.installerImage);
+    assert.match(result.scripts.installation.script, /provider-preload/);
     const defaults = Object.fromEntries(result.variables.map(variable => [variable.env_variable, variable.default_value]));
     assert.equal(defaults.NODEVEYR_PUBLIC_AUTHORITY, deployment.publicAuthority);
     assert.equal(defaults.NODEVEYR_PORT, String(deployment.webPort));
@@ -25,7 +28,7 @@ test('release egg requires a pinned image and deployment with distinct allocatio
     assert.equal(defaults.FXSERVER_SHA256, deployment.fxSha256);
     assert.match(result.description, /30120.*40420/);
     assert.throws(() => egg(digest, 'example/releases'));
-    for (const override of [{webPort: 30120}, {publicAuthority: 'panel.example.invalid:443'}, {publicAuthority: 'https://panel.provider.example.com:443'}, {fxSha256: ''}]) {
+    for (const override of [{installerImage: digest}, {installerImage: 'ghcr.io/example/nodeveyr-installer:latest'}, {webPort: 30120}, {publicAuthority: 'panel.example.invalid:443'}, {publicAuthority: 'https://panel.provider.example.com:443'}, {fxSha256: ''}]) {
         assert.throws(() => egg(digest, 'example/releases', {...deployment, ...override}));
     }
     for (const image of ['ghcr.io/example/nodeveyr:latest', 'https://bad.invalid', '~nodeveyr-provider:latest']) {

@@ -63,3 +63,9 @@ USER 1000:1000
 # Wings may override UID; runtime discovers actual UID. No eval of STARTUP.
 ENTRYPOINT ["/opt/nodeveyr/nodeveyr"]
 CMD ["provider-serve"]
+
+# Wings supplies the installation script as the container command.
+FROM provider AS provider-installer
+USER 0:0
+ENTRYPOINT []
+CMD ["bash"]

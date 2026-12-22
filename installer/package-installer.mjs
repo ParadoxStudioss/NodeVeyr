@@ -10,7 +10,7 @@ if(!outArg||process.argv.length>6)throw Error('Usage: node installer/package-ins
 const deployment=deploymentPath ? JSON.parse(readFileSync(deploymentPath,'utf8')) : undefined;
 const out=resolve(outArg);const generated=egg(image,repo,deployment);const tree=join(out,'tree');mkdirSync(out,{mode:0o755});mkdirSync(tree);
 const pins=JSON.parse(readFileSync(join(root,'release/toolchain.json'),'utf8'));
-const files=['installer/install.sh','installer/generate-egg.mjs','installer/package-installer.mjs','images/runtime/Dockerfile','release/toolchain.json','release/update-manifest.mjs','release/prepare-tuf-targets.mjs','package.json','tests/stage-06-provider.sh','tests/stage-06-egg.test.mjs','tests/stage-05-trust.test.mjs','internal/updater/tuf.cjs'];
+const files=['installer/install.sh','installer/preload.sh','installer/generate-egg.mjs','installer/package-installer.mjs','images/runtime/Dockerfile','release/toolchain.json','release/update-manifest.mjs','release/prepare-tuf-targets.mjs','package.json','tests/stage-06-provider.sh','tests/stage-06-egg.test.mjs','tests/stage-05-trust.test.mjs','internal/updater/tuf.cjs'];
 for(const name of readdirSync(join(root,'installer/fixtures/stage-06')).sort())files.push('installer/fixtures/stage-06/'+name);
 function add(name,bytes){const dst=join(tree,name);mkdirSync(dirname(dst),{recursive:true});writeFileSync(dst,bytes,{flag:'wx',mode:0o644});}
 for(const file of files){const src=join(root,file);const st=lstatSync(src);if(!st.isFile()||st.size>2*1024*1024)throw Error('Unsafe installer input '+file);add(file,readFileSync(src));}

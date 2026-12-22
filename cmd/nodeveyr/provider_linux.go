@@ -20,6 +20,7 @@ import (
 	"syscall"
 	"time"
 
+	"nodeveyr.local/core/internal/bootstrap"
 	"nodeveyr.local/core/internal/core"
 	"nodeveyr.local/core/internal/fxserver"
 	"nodeveyr.local/core/internal/updater"
@@ -179,7 +180,7 @@ func providerDirectory(p string) error {
 	mounted := mountedAt(mounts, filepath.Dir(p))
 	mounts.Close()
 	if !mounted {
-		return errors.New("mount a persistent volume at /home/container before starting provider mode")
+		return fmt.Errorf("mount a persistent volume at %s before running provider mode", filepath.Dir(p))
 	}
 	if real, e := filepath.EvalSymlinks(filepath.Dir(p)); e != nil || real != filepath.Dir(p) {
 		return errors.New("provider mount must be canonical and available")
@@ -191,6 +192,41 @@ func providerDirectory(p string) error {
 	if e != nil || !i.IsDir() || i.Mode().Perm()&0077 != 0 || i.Sys().(*syscall.Stat_t).Uid != uint32(os.Geteuid()) {
 		return errors.New("provider data directory must be private and workload-owned; ask the provider to fix the mount handoff")
 	}
+	return nil
+}
+
+// Verify the signed package while Wings has the volume mounted for installation.
+// The runtime verifies the same receipt and immutable package when it starts.
+func providerPreload(ctx context.Context) error {
+	p, err := readProviderConfig(os.Getenv)
+	if err != nil {
+		return err
+	}
+	if err = p.readAnchor(); err != nil {
+		return err
+	}
+	const data = "/mnt/server/nodeveyr"
+	if err = providerDirectory(data); err != nil {
+		return err
+	}
+	instance, err := bootstrap.Open(data, p.settings.Zone, defaultReserve)
+	if err != nil {
+		return err
+	}
+	defer instance.Close()
+
+	executable, err := os.Executable()
+	if err != nil {
+		return err
+	}
+	store, err := updater.NewStore(instance.Root, filepath.Dir(executable), installedVersion)
+	if err != nil {
+		return err
+	}
+	if err = store.VerifyInitialSeed(ctx, p.settings, p.anchor); err != nil {
+		return fmt.Errorf("could not preload the signed NodeVeyr package: %w", err)
+	}
+	fmt.Println("NodeVeyr package verified and ready for first start.")
 	return nil
 }
 func providerWrite(p string, b []byte, replace bool) error {

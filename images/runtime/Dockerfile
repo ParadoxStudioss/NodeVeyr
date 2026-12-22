@@ -54,9 +54,11 @@ RUN test "${#NODEVEYR_TRUST_SHA256}" = 64 && \
     printf '%s  %s\n' "$NODEVEYR_TRUST_SHA256" /opt/nodeveyr-trust/root.json | sha256sum -c - && \
     printf '%s\n' "$NODEVEYR_TRUST_SHA256" > /opt/nodeveyr-trust/root.sha256 && \
     chmod 0444 /opt/nodeveyr-trust/root.json /opt/nodeveyr-trust/root.sha256 && \
-    chmod 0555 /opt/nodeveyr-trust && mkdir -p /home/container
+    chmod 0555 /opt/nodeveyr-trust && \
+    groupmod -n container node && usermod -l container -d /home/container node && \
+    install -d -o 1000 -g 1000 -m 0755 /home/container
 WORKDIR /home/container
-ENV HOME=/home/container NODEVEYR_DATA=/home/container/nodeveyr
+ENV HOME=/home/container USER=container NODEVEYR_DATA=/home/container/nodeveyr
 USER 1000:1000
 # Wings may override UID; runtime discovers actual UID. No eval of STARTUP.
 ENTRYPOINT ["/opt/nodeveyr/nodeveyr"]
